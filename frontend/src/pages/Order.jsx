@@ -1,7 +1,8 @@
+import { ask, notify } from '../components/Dialog'
 import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import QRCode from 'qrcode'
-import { api, fmtDate, ITEM_STATUS, STATUS } from '../api'
+import { api, fmtDate, fmtUsdt, ITEM_STATUS, STATUS } from '../api'
 
 const FLOW = ['awaiting_payment', 'paid', 'in_progress', 'done']
 
@@ -11,11 +12,17 @@ export default function Order() {
   const [error, setError] = useState('')
   const [checking, setChecking] = useState(false)
 
-  useEffect(() => { api(`/orders/${id}`).then(setO).catch(e => setError(e.message)) }, [id])
+  useEffect(() => {
+    let live = true  // ответ по старому id не должен перезаписать новый заказ
+    setO(null); setError('')
+    api(`/orders/${id}`).then(x => live && setO(x)).catch(e => live && setError(e.message))
+    return () => { live = false }
+  }, [id])
   useEffect(() => {
     if (o?.status !== 'awaiting_payment') return
-    const t = setInterval(() => api(`/orders/${id}/check`, { method: 'POST' }).then(setO).catch(() => {}), 30000)
-    return () => clearInterval(t)
+    let live = true  // ответ опроса после отмены не должен вернуть статус «ожидает оплаты»
+    const t = setInterval(() => api(`/orders/${id}/check`, { method: 'POST' }).then(x => live && setO(x)).catch(() => {}), 30000)
+    return () => { live = false; clearInterval(t) }
   }, [id, o?.status])
 
   if (error) return <div className="alert error">{error}</div>
@@ -23,11 +30,14 @@ export default function Order() {
 
   const check = async () => {
     setChecking(true)
-    try { setO(await api(`/orders/${id}/check`, { method: 'POST' })) } finally { setChecking(false) }
+    try { setO(await api(`/orders/${id}/check`, { method: 'POST' })) } catch (e) { notify(e.message) } finally { setChecking(false) }
   }
-  const cancel = async () => { if (confirm('Отменить заказ?')) setO(await api(`/orders/${id}/cancel`, { method: 'POST' })) }
+  const cancel = async () => {
+    if (!(await ask('Отменить заказ?', { ok: 'Отменить заказ', danger: true }))) return
+    try { setO(await api(`/orders/${id}/cancel`, { method: 'POST' })) } catch (e) { notify(e.message); api(`/orders/${id}`).then(setO).catch(() => {}) }
+  }
   const step = FLOW.indexOf(o.status)
-  const placed = o.items.filter(i => i.status === 'placed').length
+  const { placed } = o
 
   return (
     <>
@@ -53,6 +63,7 @@ export default function Order() {
 
       <div className="card flush">
         <div className="pad group-head"><h3>Состав заказа</h3><span className="muted">{o.links_count} × ${o.price_per_link} = <b>${o.total}</b></span></div>
+        {o.items.length < o.links_count && <div className="pad muted small">Показаны первые {o.items.length} из {o.links_count} ссылок.</div>}
         <div className="table-wrap">
           <table>
             <thead><tr><th>Список</th><th>Донор</th><th>Акцептор</th><th>Анкор</th><th>Период</th><th>Статус</th><th>Размещение</th></tr></thead>
@@ -62,7 +73,7 @@ export default function Order() {
                   <td>{i.group_no}</td><td className="domain">{i.domain}</td><td className="break">{i.acceptor}</td><td>{i.anchor}</td>
                   <td className="nowrap">{i.date_from ? `${fmtDate(i.date_from)} — ${fmtDate(i.date_to)}` : '—'}</td>
                   <td><span className={`badge ${i.status}`}>{ITEM_STATUS[i.status]}</span></td>
-                  <td className="break">{i.placed_url ? <a href={i.placed_url} target="_blank" rel="noreferrer noopener">{i.placed_url}</a> : '—'}</td>
+                  <td className="break">{/^https?:\/\//i.test(i.placed_url || '') ? <a href={i.placed_url} target="_blank" rel="noreferrer noopener">{i.placed_url}</a> : i.placed_url || '—'}</td>
                 </tr>
               ))}
             </tbody>
@@ -77,7 +88,9 @@ function Payment({ o, onCheck, checking, onCancel }) {
   const [qr, setQr] = useState('')
   const [copied, setCopied] = useState('')
   useEffect(() => { if (o.wallet) QRCode.toDataURL(o.wallet, { width: 220, margin: 1 }).then(setQr) }, [o.wallet])
-  const copy = (text, what) => navigator.clipboard.writeText(text).then(() => { setCopied(what); setTimeout(() => setCopied(''), 1500) })
+  const copy = (text, what) => (navigator.clipboard?.writeText(text) ?? Promise.reject())
+    .then(() => { setCopied(what); setTimeout(() => setCopied(''), 1500) })
+    .catch(() => notify(`Не удалось скопировать, выделите вручную: ${text}`))
 
   if (!o.wallet) return <div className="alert error">Кошелёк для оплаты не настроен. Свяжитесь с менеджером.</div>
   return (
@@ -87,7 +100,7 @@ function Payment({ o, onCheck, checking, onCancel }) {
         <h2>Оплата USDT (TRC20)</h2>
         <div>
           <div className="muted small">Сумма к оплате — переведите <b>точно</b> эту сумму</div>
-          <div className="copy-row"><span className="amount">{o.pay_amount} USDT</span>
+          <div className="copy-row"><span className="amount">{fmtUsdt(o.pay_amount)} USDT</span>
             <button className="btn sm" onClick={() => copy(o.pay_amount, 'amount')}>{copied === 'amount' ? 'Скопировано' : 'Копировать'}</button></div>
         </div>
         <div>
@@ -96,6 +109,7 @@ function Payment({ o, onCheck, checking, onCancel }) {
             <button className="btn sm" onClick={() => copy(o.wallet, 'wallet')}>{copied === 'wallet' ? 'Скопировано' : 'Копировать'}</button></div>
         </div>
         <ul className="hint-list">
+          <li>«Копировать» копирует сумму с точкой ({o.pay_amount}) — в таком виде её принимают все кошельки и биржи.</li>
           <li>Тысячные в сумме уникальны для вашего заказа — по ним мы автоматически находим платёж.</li>
           <li>Отправляйте только USDT в сети TRC20. Комиссию сети оплачивает отправитель.</li>
           <li>Статус обновляется сам каждые 30 секунд. Оплатить нужно до {new Date(o.expires_at + 'Z').toLocaleString('ru-RU')}.</li>

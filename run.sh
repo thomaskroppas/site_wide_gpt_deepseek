@@ -2,7 +2,11 @@
 # Локальный запуск без Docker: один процесс uvicorn отдаёт API и собранный фронтенд.
 set -euo pipefail
 cd "$(dirname "$0")"
-[ -f .env ] || cp .env.example .env
+if [ ! -f .env ]; then
+  pw="$(openssl rand -hex 8)"
+  sed -e "s/^SECRET_KEY=.*/SECRET_KEY=$(openssl rand -hex 32)/" -e "s/^ADMIN_PASSWORD=.*/ADMIN_PASSWORD=$pw/" .env.example > .env
+  echo "Создан .env. Вход администратора: $(grep ^ADMIN_EMAIL= .env | cut -d= -f2) / $pw"
+fi
 set -a; . ./.env; set +a
 PORT="${PORT:-8710}"
 

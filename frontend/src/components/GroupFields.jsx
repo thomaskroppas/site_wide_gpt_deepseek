@@ -1,11 +1,13 @@
-const tomorrow = () => new Date(Date.now() + 86400000).toISOString().slice(0, 10)
+// локальная дата: toISOString() дал бы UTC, и с 00:00 до 03:00 по Москве «завтра» было бы сегодняшним днём
+const tomorrow = () => { const d = new Date(); d.setDate(d.getDate() + 1); return d.toLocaleDateString('sv-SE') }
 
-export default function GroupFields({ group, onChange }) {
+export default function GroupFields({ group, onChange, children }) {
   const set = (k, v) => onChange({ ...group, [k]: v })
   return (
     <div className="group-fields">
       <label>Акцептор<input type="url" placeholder="https://your-site.com/page" value={group.acceptor} onChange={e => set('acceptor', e.target.value)} /></label>
       <label>Анкор<input placeholder="Текст ссылки" value={group.anchor} onChange={e => set('anchor', e.target.value)} /></label>
+      {children}
       <label className="check">
         <input type="checkbox" checked={group.useDates}
           onChange={e => onChange({ ...group, useDates: e.target.checked, date_from: group.date_from || tomorrow(), date_to: group.date_to || '' })} />
@@ -33,5 +35,5 @@ export function groupError(g, i) {
 export const groupPayload = g => ({
   acceptor: g.acceptor.trim(), anchor: g.anchor.trim(),
   date_from: g.useDates ? g.date_from : null, date_to: g.useDates ? g.date_to : null,
-  site_ids: g.siteIds,
+  site_ids: g.siteIds, count: g.count,
 })

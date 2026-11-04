@@ -21,7 +21,10 @@ def verify_login(data: dict) -> bool:
     check = "\n".join(f"{k}={data[k]}" for k in sorted(data) if k != "hash" and data[k] is not None)
     secret = hashlib.sha256(token().encode()).digest()
     good = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
-    fresh = time.time() - int(data.get("auth_date", 0)) < 86400
+    try:
+        fresh = time.time() - int(data.get("auth_date", 0)) < 86400
+    except (TypeError, ValueError):
+        return False
     return fresh and hmac.compare_digest(good, str(data["hash"]))
 
 
@@ -40,11 +43,11 @@ def notify_admin(text):
 
 
 def answers():
-    price = os.getenv("PRICE_PER_LINK", "10")
+    price, auto = os.getenv("PRICE_PER_LINK", "15"), os.getenv("PRICE_AUTO", "10")
     site = os.getenv("SITE_URL", "http://localhost:8710")
     return {
         "/start": f"Привет! Мы размещаем сквозные (sitewide) ссылки.\n\n/price — стоимость\n/services — услуги\n/site — каталог сайтов\n/pay — оплата",
-        "/price": f"Сквозная ссылка — ${price} за сайт. Без скрытых платежей.",
+        "/price": f"Сквозная ссылка: ${price} за сайт при выборе сайтов, ${auto} при авто-подборе. Без скрытых платежей.",
         "/services": "• Сквозные ссылки (sitewide) на сайтах из каталога\n• Статьи — скоро\n\nВы выбираете сайты, указываете анкоры и акцепторы, оплачиваете — мы размещаем и присылаем отчёт.",
         "/site": f"Каталог сайтов и оформление заказа: {site}\nВход по почте или через Telegram.",
         "/pay": "Оплата в USDT (сеть TRC20). Оплата определяется автоматически, после неё заказ уходит в работу.",
@@ -58,7 +61,12 @@ def run_bot():
         try:
             r = httpx.get(f"https://api.telegram.org/bot{token()}/getUpdates",
                           params={"offset": offset, "timeout": 50}, timeout=60)
-            for upd in r.json().get("result", []):
+            body = r.json()
+            if not body.get("ok"):  # неверный токен / 409 — без паузы цикл долбил бы API
+                log.warning("bot polling: %s", body.get("description"))
+                time.sleep(30)
+                continue
+            for upd in body.get("result", []):
                 offset = upd["update_id"] + 1
                 msg = upd.get("message") or {}
                 text = (msg.get("text") or "").split("@")[0].strip().lower()

@@ -1,6 +1,7 @@
+import { ask, notify } from '../components/Dialog'
 import { useEffect, useMemo, useState } from 'react'
 import { Link, NavLink, Route, Routes, useParams } from 'react-router-dom'
-import { api, download, fmtDate, fmtNum, ITEM_STATUS, STATUS } from '../api'
+import { api, download, fmtDate, fmtNum, fmtUsdt, ITEM_STATUS, STATUS } from '../api'
 
 export default function Admin() {
   return (
@@ -26,7 +27,7 @@ export default function Admin() {
 function AdminOrders() {
   const [status, setStatus] = useState('')
   const [orders, setOrders] = useState(null)
-  useEffect(() => { api(`/admin/orders?status=${status}`).then(setOrders) }, [status])
+  useEffect(() => { api(`/admin/orders?status=${status}`).then(setOrders).catch(e => notify(e.message)) }, [status])
   return (
     <>
       <div className="filters">
@@ -42,7 +43,7 @@ function AdminOrders() {
             {(orders || []).map(o => (
               <tr key={o.id}>
                 <td><Link to={`/admin/orders/${o.id}`}>#{o.id}</Link></td><td>{fmtDate(o.created_at)}</td><td>{o.user}</td>
-                <td>{o.links_count}</td><td>${o.total}</td><td>{o.pay_amount}</td>
+                <td>{o.links_count}</td><td>${o.total}</td><td>{fmtUsdt(o.pay_amount)}</td>
                 <td><span className={`badge ${o.status}`}>{STATUS[o.status]}</span></td>
               </tr>
             ))}
@@ -61,13 +62,13 @@ function AdminOrder() {
   const [domains, setDomains] = useState([])
   const [msg, setMsg] = useState('')
   useEffect(() => {
-    api(`/orders/${id}`).then(x => { setO(x); setNote(x.admin_note || '') })
-    api('/admin/sites').then(s => setDomains(s.filter(x => x.is_active).map(x => x.domain)))
+    api(`/orders/${id}`).then(x => { setO(x); setNote(x.admin_note || '') }).catch(e => notify(e.message))
+    api('/admin/sites').then(s => setDomains(s.filter(x => x.is_active).map(x => x.domain))).catch(e => notify(e.message))
   }, [id])
   if (!o) return <div className="muted">Загрузка…</div>
 
   const patch = async body => { try { setO(await api(`/admin/orders/${id}`, { method: 'PATCH', body })); setMsg('Сохранено') } catch (e) { setMsg(e.message) } }
-  const patchItem = async (iid, body) => { try { setO(await api(`/admin/items/${iid}`, { method: 'PATCH', body })) } catch (e) { alert(e.message) } }
+  const patchItem = async (iid, body) => { try { setO(await api(`/admin/items/${iid}`, { method: 'PATCH', body })) } catch (e) { notify(e.message) } }
 
   return (
     <>
@@ -75,14 +76,14 @@ function AdminOrder() {
         <div className="group-head">
           <h2>Заказ #{o.id} <span className={`badge ${o.status}`}>{STATUS[o.status]}</span></h2>
           <span className="row">
-            {o.status === 'awaiting_payment' && <button className="btn sm" onClick={() => api(`/orders/${id}/check`, { method: 'POST' }).then(setO)}>Проверить оплату</button>}
-            <button className="btn sm" onClick={() => download(`/admin/orders/${id}/csv`, `order-${id}.csv`)}>CSV для поставщика</button>
+            {o.status === 'awaiting_payment' && <button className="btn sm" onClick={() => api(`/orders/${id}/check`, { method: 'POST' }).then(setO).catch(e => notify(e.message))}>Проверить оплату</button>}
+            <button className="btn sm" onClick={() => download(`/admin/orders/${id}/csv`, `order-${id}.csv`).catch(e => notify(e.message))}>CSV для поставщика</button>
           </span>
         </div>
         <dl className="kv">
           <dt>Клиент</dt><dd>{o.user}</dd>
           <dt>Создан</dt><dd>{new Date(o.created_at + 'Z').toLocaleString('ru-RU')}</dd>
-          <dt>Сумма / к оплате</dt><dd>${o.total} / {o.pay_amount} USDT</dd>
+          <dt>Сумма / к оплате</dt><dd>${o.total} / {fmtUsdt(o.pay_amount)} USDT</dd>
           {o.tx_id && <><dt>Транзакция</dt><dd><a href={`https://tronscan.org/#/transaction/${o.tx_id}`} target="_blank" rel="noreferrer">{o.tx_id.slice(0, 16)}…</a></dd></>}
         </dl>
         <div className="row wrap">
@@ -97,6 +98,7 @@ function AdminOrder() {
         </div>
       </div>
       <datalist id="domains">{domains.map(d => <option key={d} value={d} />)}</datalist>
+      {o.items.length < o.links_count && <div className="muted small">Показаны первые {o.items.length} из {o.links_count} позиций — полный список в «CSV для поставщика».</div>}
       <div className="table-wrap card flush">
         <table>
           <thead><tr><th>Список</th><th>Донор</th><th>Акцептор / анкор</th><th>Период</th><th>Статус</th><th>URL размещения</th><th>Замена донора</th></tr></thead>
@@ -138,7 +140,7 @@ function AdminSites() {
   const [q, setQ] = useState('')
   const [show, setShow] = useState('active')
   const [msg, setMsg] = useState('')
-  const load = () => api('/admin/sites').then(setSites)
+  const load = () => api('/admin/sites').then(setSites).catch(e => notify(e.message))
   useEffect(() => { load() }, [])
 
   const run = async (path, text, done) => {
@@ -149,7 +151,11 @@ function AdminSites() {
     } catch (e) { setMsg(e.message) }
   }
   const readFile = (e, set) => { const f = e.target.files[0]; if (f) f.text().then(set); e.target.value = '' }
-  const toggle = async s => { await api(`/admin/sites/${s.id}`, { method: 'PATCH', body: { is_active: !s.is_active } }); load() }
+  const toggle = s => api(`/admin/sites/${s.id}`, { method: 'PATCH', body: { is_active: !s.is_active } }).then(load).catch(e => notify(e.message))
+  const [editing, setEditing] = useState(null)
+  const saveSite = async body => {
+    try { await api(`/admin/sites/${editing}`, { method: 'PATCH', body }); setEditing(null); setMsg('Сайт сохранён'); load() } catch (e) { notify(e.message) }
+  }
 
   const list = useMemo(() => (sites || []).filter(s =>
     (show === 'all' || (show === 'active') === s.is_active) && s.domain.includes(q.trim().toLowerCase())), [sites, q, show])
@@ -169,7 +175,7 @@ function AdminSites() {
           <h3>Удалить сайты списком</h3>
           <p className="muted small">По домену на строку. Сайты пропадут из каталога, но останутся в истории заказов — их можно вернуть повторным добавлением.</p>
           <textarea rows="8" value={delText} onChange={e => setDelText(e.target.value)} placeholder={'example.com\nhttps://www.site2.net/'} />
-          <div className="row"><button className="btn danger" disabled={!delText.trim()} onClick={() => confirm('Убрать эти сайты из каталога?') && run('/admin/sites/remove', delText, setDelText)}>Удалить</button></div>
+          <div className="row"><button className="btn danger" disabled={!delText.trim()} onClick={async () => (await ask('Убрать эти сайты из каталога?', { ok: 'Удалить', danger: true })) && run('/admin/sites/remove', delText, setDelText)}>Удалить</button></div>
         </div>
       </div>
       {msg && <div className="alert info">{msg}</div>}
@@ -183,12 +189,15 @@ function AdminSites() {
       </div>
       <div className="table-wrap card flush">
         <table>
-          <thead><tr><th>Сайт</th><th>DR</th><th>Трафик</th><th>Страна</th><th>Язык</th><th>Тематика</th><th></th></tr></thead>
+          <thead><tr><th>Сайт</th><th>DR</th><th>Трафик</th><th>Страна</th><th>Язык</th><th>Тематика</th>{show !== 'active' && <th>Удалён</th>}<th></th></tr></thead>
           <tbody>
-            {list.slice(0, 500).map(s => (
+            {list.slice(0, 500).map(s => editing === s.id ? <SiteEditRow key={s.id} s={s} removedCol={show !== 'active'} onSave={saveSite} onCancel={() => setEditing(null)} /> : (
               <tr key={s.id} className={s.is_active ? '' : 'muted'}>
-                <td className="domain">{s.domain}</td><td>{s.dr}</td><td>{fmtNum(s.traffic)}</td><td>{s.country}</td><td>{s.language}</td><td>{s.category}</td>
-                <td><button className="btn ghost sm" onClick={() => toggle(s)}>{s.is_active ? 'Убрать' : 'Вернуть'}</button></td>
+                <td className="domain">{s.domain}</td><td>{s.dr}</td><td>{fmtNum(s.traffic)}</td><td>{s.country}</td><td>{s.language}</td><td>{s.category}</td>{show !== 'active' && <td className="nowrap">{s.removed_at ? fmtDate(s.removed_at + 'Z') : ''}</td>}
+                <td><span className="row nowrap">
+                  <button className="btn ghost sm" onClick={() => setEditing(s.id)}>Изменить</button>
+                  <button className="btn ghost sm" onClick={() => toggle(s)}>{s.is_active ? 'Убрать' : 'Вернуть'}</button>
+                </span></td>
               </tr>
             ))}
           </tbody>
@@ -199,20 +208,96 @@ function AdminSites() {
   )
 }
 
+const SITE_FIELDS = ['domain', 'dr', 'traffic', 'country', 'language', 'category']
+
+function SiteEditRow({ s, removedCol, onSave, onCancel }) {
+  const [v, setV] = useState(() => Object.fromEntries(SITE_FIELDS.map(k => [k, s[k] ?? ''])))
+  const save = () => onSave({ ...v, dr: +v.dr || 0, traffic: +v.traffic || 0 })
+  return (
+    <tr className="selected editing" onKeyDown={e => { if (e.key === 'Enter') save(); if (e.key === 'Escape') onCancel() }}>
+      {SITE_FIELDS.map(k => (
+        <td key={k}><input aria-label={k} type={k === 'dr' || k === 'traffic' ? 'number' : 'text'} inputMode={k === 'dr' || k === 'traffic' ? 'numeric' : undefined} value={v[k]}
+          onChange={e => setV({ ...v, [k]: e.target.value })} /></td>
+      ))}
+      {removedCol && <td className="nowrap">{s.removed_at ? fmtDate(s.removed_at + 'Z') : ''}</td>}
+      <td><span className="row nowrap">
+        <button className="btn primary sm" onClick={save}>Сохранить</button>
+        <button className="btn ghost sm" onClick={onCancel}>Отмена</button>
+      </span></td>
+    </tr>
+  )
+}
+
+const ROLE = { false: 'Пользователь', true: 'Админ' }
+
 function AdminUsers() {
   const [users, setUsers] = useState([])
-  useEffect(() => { api('/admin/users').then(setUsers) }, [])
+  const [form, setForm] = useState({ email: '', password: '', is_admin: false })
+  const [editing, setEditing] = useState(null)
+  const [msg, setMsg] = useState('')
+  const load = () => api('/admin/users').then(setUsers).catch(e => notify(e.message))
+  useEffect(() => { load() }, [])
+
+  const call = async (path, method, body, ok) => {
+    try { await api(path, { method, body }); setMsg(ok); load(); return true } catch (e) { setMsg(e.message); return false }
+  }
+  const create = async e => {
+    e.preventDefault()
+    if (await call('/admin/users', 'POST', form, `Учётка ${form.email} создана`)) setForm({ email: '', password: '', is_admin: false })
+  }
+  const remove = async u => (await ask(`Удалить учётку ${u.email || u.telegram_username || u.id}?`, { ok: 'Удалить', danger: true })) && call(`/admin/users/${u.id}`, 'DELETE', undefined, 'Учётка удалена')
+
   return (
-    <div className="table-wrap card flush">
-      <table>
-        <thead><tr><th>ID</th><th>Email</th><th>Telegram</th><th>Заказов</th><th>Регистрация</th><th>Роль</th></tr></thead>
-        <tbody>
-          {users.map(u => (
-            <tr key={u.id}><td>{u.id}</td><td>{u.email || '—'}</td><td>{u.telegram_username ? '@' + u.telegram_username : u.telegram_id || '—'}</td>
-              <td>{u.orders}</td><td>{fmtDate(u.created_at)}</td><td>{u.is_admin ? 'Админ' : 'Клиент'}</td></tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+    <>
+      <form className="card row wrap" onSubmit={create}>
+        <label className="grow">Email<input type="email" required value={form.email} onChange={e => setForm({ ...form, email: e.target.value })} /></label>
+        <label className="grow">Пароль<input type="text" required minLength="8" value={form.password} onChange={e => setForm({ ...form, password: e.target.value })} placeholder="минимум 8 символов" /></label>
+        <label>Роль<select value={String(form.is_admin)} onChange={e => setForm({ ...form, is_admin: e.target.value === 'true' })}>
+          {Object.entries(ROLE).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+        </select></label>
+        <button className="btn primary">Добавить учётку</button>
+      </form>
+      {msg && <div className="alert info">{msg}</div>}
+      <div className="table-wrap card flush">
+        <table>
+          <thead><tr><th>ID</th><th>Email</th><th>Telegram</th><th>Заказов</th><th>Регистрация</th><th>Роль</th><th></th></tr></thead>
+          <tbody>
+            {users.map(u => editing === u.id ? (
+              <UserEditRow key={u.id} u={u} onCancel={() => setEditing(null)}
+                onSave={async body => { if (await call(`/admin/users/${u.id}`, 'PATCH', body, 'Учётка сохранена')) setEditing(null) }} />
+            ) : (
+              <tr key={u.id}><td>{u.id}</td><td>{u.email || '—'}</td><td>{u.telegram_username ? '@' + u.telegram_username : u.telegram_id || '—'}</td>
+                <td>{u.orders}</td><td>{fmtDate(u.created_at)}</td><td>{ROLE[u.is_admin]}</td>
+                <td><span className="row nowrap">
+                  <button className="btn ghost sm" onClick={() => setEditing(u.id)}>Изменить</button>
+                  <button className="btn ghost sm" onClick={() => remove(u)}>Удалить</button>
+                </span></td></tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </>
+  )
+}
+
+function UserEditRow({ u, onSave, onCancel }) {
+  const [email, setEmail] = useState(u.email || '')
+  const [password, setPassword] = useState('')
+  const [isAdmin, setIsAdmin] = useState(u.is_admin)
+  const save = () => onSave({ ...(email && email !== u.email ? { email } : {}), ...(password ? { password } : {}), is_admin: isAdmin })
+  return (
+    <tr className="selected editing">
+      <td>{u.id}</td>
+      <td><input type="email" aria-label="Email" value={email} onChange={e => setEmail(e.target.value)} /></td>
+      <td><input type="text" aria-label="Новый пароль" value={password} onChange={e => setPassword(e.target.value)} placeholder="новый пароль" /></td>
+      <td>{u.orders}</td><td>{fmtDate(u.created_at)}</td>
+      <td><select aria-label="Роль" value={String(isAdmin)} onChange={e => setIsAdmin(e.target.value === 'true')}>
+        {Object.entries(ROLE).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+      </select></td>
+      <td><span className="row nowrap">
+        <button className="btn primary sm" onClick={save}>Сохранить</button>
+        <button className="btn ghost sm" onClick={onCancel}>Отмена</button>
+      </span></td>
+    </tr>
   )
 }

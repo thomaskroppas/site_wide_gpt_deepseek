@@ -1,39 +1,37 @@
+import { ask } from '../components/Dialog'
 import { useEffect, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { emptyGroup, getCart, setCart } from '../api'
+import { useLocation, useNavigate } from 'react-router-dom'
+import { TTL, cartCount, drop, emptyGroup, getCart, load, save, setCart, validGroups } from '../api'
 import { useApp } from '../App'
 import GroupFields, { groupError } from '../components/GroupFields'
 import SitePicker, { useSites } from '../components/SitePicker'
 
-const loadDraft = () => {
-  const cart = getCart()
-  if (cart?.mode === 'groups') return cart.groups
-  return JSON.parse(localStorage.getItem('planDraft') || 'null') || [emptyGroup()]
-}
 
 export default function Plan() {
   const { config, refreshCart } = useApp()
   const nav = useNavigate()
+  // «Изменить списки» из корзины открывает её содержимое; обычный заход — свой черновик, который потом добавится к корзине
+  const editing = useLocation().state?.edit && getCart()?.mode === 'groups'
   const sites = useSites()
-  const [groups, setGroups] = useState(loadDraft)
+  const [groups, setGroups] = useState(() => (editing ? getCart().groups : load('planDraft', validGroups)) || [emptyGroup()])
   const [picking, setPicking] = useState(null)
   const [error, setError] = useState('')
   const byId = Object.fromEntries((sites || []).map(s => [s.id, s]))
   const total = groups.reduce((s, g) => s + g.siteIds.length, 0)
 
-  useEffect(() => localStorage.setItem('planDraft', JSON.stringify(groups)), [groups])
+  useEffect(() => { if (!editing) save('planDraft', groups, TTL.draft) }, [groups, editing])
 
   const update = (i, g) => setGroups(groups.map((x, j) => (j === i ? g : x)))
   const remove = i => setGroups(groups.filter((_, j) => j !== i))
 
-  const toCart = () => {
+  const toCart = async () => {
     const err = groups.map(groupError).find(Boolean) || (groups.some(g => !g.siteIds.length) ? 'В каждом списке выберите хотя бы один сайт' : '')
       || (total < config.min_links ? `Минимальный заказ — ${config.min_links} ссылок` : '')
     if (err) return setError(err)
     const cart = getCart()
-    if (cart?.mode === 'sites' && !confirm('В корзине уже есть выбранные сайты. Заменить их?')) return
-    setCart({ mode: 'groups', groups })
-    localStorage.removeItem('planDraft')
+    if (cart && cart.mode !== 'groups' && cartCount(cart) && !(await ask('В корзине уже есть другой заказ. Заменить его?'))) return
+    setCart({ mode: 'groups', groups: editing || cart?.mode !== 'groups' ? groups : [...cart.groups, ...groups] })
+    if (!editing) drop('planDraft')
     refreshCart()
     nav('/cart')
   }
@@ -41,7 +39,7 @@ export default function Plan() {
   return (
     <>
       <div className="page-head">
-        <h1>Сначала акцепторы</h1>
+        <h1>Сквозные ссылки</h1>
         <p className="muted">Укажите акцептор и анкор, затем подберите под них сайты.</p>
       </div>
       {groups.map((g, i) => (

@@ -2,7 +2,7 @@ import os
 from datetime import datetime, timezone
 
 from sqlalchemy import (Boolean, Column, Date, DateTime, Float, ForeignKey, Integer, Numeric, String, Text,
-                        create_engine)
+                        create_engine, event)
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./data.db")
@@ -11,6 +11,14 @@ engine = create_engine(
     connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {},
     pool_pre_ping=True,
 )
+if DATABASE_URL.startswith("sqlite"):
+    # WAL + ожидание блокировки: фоновая проверка оплат и запросы пишут одновременно, без этого «database is locked»
+    @event.listens_for(engine, "connect")
+    def _sqlite_pragmas(conn, _):
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+
+
 SessionLocal = sessionmaker(autoflush=False, bind=engine)
 Base = declarative_base()
 
@@ -48,6 +56,7 @@ class Site(Base):
     language = Column(String(64), default="")
     category = Column(String(128), default="")
     is_active = Column(Boolean, default=True, nullable=False)
+    removed_at = Column(DateTime)  # когда убран из каталога; None — в каталоге
     created_at = Column(DateTime, default=now)
 
 

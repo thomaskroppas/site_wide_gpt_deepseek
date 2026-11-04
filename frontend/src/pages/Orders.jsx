@@ -4,7 +4,9 @@ import { api, fmtDate, STATUS } from '../api'
 
 export default function Orders() {
   const [orders, setOrders] = useState(null)
-  useEffect(() => { api('/orders').then(setOrders) }, [])
+  const [error, setError] = useState('')
+  useEffect(() => { api('/orders').then(setOrders).catch(e => setError(e.message)) }, [])
+  if (error) return <div className="alert error">{error}</div>
   if (!orders) return <div className="muted">Загрузка…</div>
   return (
     <>

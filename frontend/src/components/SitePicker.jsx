@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api, fmtNum } from '../api'
+import { notify } from './Dialog'
 
 let cache = null
 export function useSites() {
   const [sites, setSites] = useState(cache)
   useEffect(() => {
-    api('/sites').then(s => { cache = s; setSites(s) })
+    api('/sites').then(s => { cache = s; setSites(s) }).catch(e => notify(`Не удалось загрузить сайты: ${e.message}`))
   }, [])
   return sites
 }
@@ -45,12 +46,12 @@ export default function SitePicker({ sites, selected, onChange }) {
   return (
     <div className="picker">
       <div className="filters">
-        <input placeholder="Поиск по домену" value={f.q} onChange={e => set('q', e.target.value)} />
-        <input type="number" placeholder="DR от" value={f.drMin} onChange={e => set('drMin', e.target.value)} />
-        <input type="number" placeholder="DR до" value={f.drMax} onChange={e => set('drMax', e.target.value)} />
-        <input type="number" placeholder="Трафик от" value={f.trafficMin} onChange={e => set('trafficMin', e.target.value)} />
+        <input aria-label="Поиск по домену" placeholder="Поиск по домену" value={f.q} onChange={e => set('q', e.target.value)} />
+        <input type="number" aria-label="DR от" placeholder="DR от" value={f.drMin} onChange={e => set('drMin', e.target.value)} />
+        <input type="number" aria-label="DR до" placeholder="DR до" value={f.drMax} onChange={e => set('drMax', e.target.value)} />
+        <input type="number" aria-label="Трафик от" placeholder="Трафик от" value={f.trafficMin} onChange={e => set('trafficMin', e.target.value)} />
         {[['country', 'Страна'], ['language', 'Язык'], ['category', 'Тематика']].map(([k, label]) => (
-          <select key={k} value={f[k]} onChange={e => set(k, e.target.value)}>
+          <select key={k} aria-label={label} value={f[k]} onChange={e => set(k, e.target.value)}>
             <option value="">{label}: все</option>
             {options(k).map(o => <option key={o}>{o}</option>)}
           </select>
