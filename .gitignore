@@ -10,3 +10,13 @@ frontend/dist/
 data/
 *.db-shm
 *.db-wal
+*.enc
+*.log
+*.key
+backups/
+.pytest_cache/
+*.pem
+*.sqlite
+*.sqlite3
+*.dump
+client_secret*.json

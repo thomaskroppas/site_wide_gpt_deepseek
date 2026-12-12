@@ -12,5 +12,5 @@ services:
     build: ./frontend
     depends_on: [backend]
     ports:
-      - "${PORT:-8710}:80"
+      - "127.0.0.1:${PORT:-8710}:80"
     restart: unless-stopped

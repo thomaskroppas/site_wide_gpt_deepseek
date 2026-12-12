@@ -1,91 +1,143 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { api, fmtNum } from '../api'
-import { notify } from './Dialog'
+import { useApp } from '../App'
 
-let cache = null
-export function useSites() {
-  const [sites, setSites] = useState(cache)
-  useEffect(() => {
-    api('/sites').then(s => { cache = s; setSites(s) }).catch(e => notify(`Не удалось загрузить сайты: ${e.message}`))
-  }, [])
-  return sites
+const labels = {
+  q: 'Поиск по домену',
+  drMin: 'DR от',
+  drMax: 'DR до',
+  trafficMin: 'Трафик от',
+  country: 'Страна',
+  language: 'Язык',
+  category: 'Тематика',
+}
+const columns = {
+  domain: 'Сайт',
+  dr: 'DR',
+  traffic: 'Трафик',
+  country: 'Страна',
+  language: 'Язык',
+  category: 'Тематика',
 }
 
-const empty = { q: '', drMin: '', drMax: '', trafficMin: '', country: '', language: '', category: '' }
-const PAGE = 200
-
-export default function SitePicker({ sites, selected, onChange }) {
-  const [f, setF] = useState(empty)
-  const [sort, setSort] = useState({ key: 'dr', dir: -1 })
-  const [limit, setLimit] = useState(PAGE)
-  const sel = useMemo(() => new Set(selected), [selected])
-  const options = key => [...new Set(sites.map(s => s[key]).filter(Boolean))].sort()
-
-  const filtered = useMemo(() => {
-    const q = f.q.trim().toLowerCase()
-    return sites.filter(s =>
-      (!q || s.domain.includes(q)) &&
-      (f.drMin === '' || s.dr >= +f.drMin) && (f.drMax === '' || s.dr <= +f.drMax) &&
-      (f.trafficMin === '' || s.traffic >= +f.trafficMin) &&
-      (!f.country || s.country === f.country) && (!f.language || s.language === f.language) &&
-      (!f.category || s.category === f.category)
-    ).sort((a, b) => (a[sort.key] > b[sort.key] ? 1 : a[sort.key] < b[sort.key] ? -1 : 0) * sort.dir)
-  }, [sites, f, sort])
-
-  const set = (k, v) => { setF({ ...f, [k]: v }); setLimit(PAGE) }
-  const allChecked = filtered.length > 0 && filtered.every(s => sel.has(s.id))
-  const toggle = id => onChange(sel.has(id) ? selected.filter(x => x !== id) : [...selected, id])
-  const selectAll = () => onChange([...new Set([...selected, ...filtered.map(s => s.id)])])
-  const unselectFiltered = () => { const ids = new Set(filtered.map(s => s.id)); onChange(selected.filter(x => !ids.has(x))) }
-  const th = (key, label) => (
-    <th className="sortable" onClick={() => setSort({ key, dir: sort.key === key ? -sort.dir : key === 'domain' ? 1 : -1 })}>
-      {label}{sort.key === key ? (sort.dir > 0 ? ' ↑' : ' ↓') : ''}
-    </th>
-  )
-
+export default function SitePicker({ index = 0 }) {
+  const { cart, change, busy } = useApp()
+  const [f, setF] = useState({})
+  const [page, setPage] = useState(1)
+  const [sort, setSort] = useState('dr')
+  const [desc, setDesc] = useState(true)
+  const [data, setData] = useState(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let live = true
+    const params = new URLSearchParams({ ...f, page, sort, desc, index })
+    setData(null)
+    api('/sites?' + params)
+      .then((x) => {
+        if (live) {
+          setData(x)
+          setError('')
+        }
+      })
+      .catch((e) => live && setError(e.message))
+    return () => {
+      live = false
+    }
+  }, [f, page, sort, desc, cart.version, index])
+  const select = (selected, ids) => change({ op: 'selection', index, selected, ids, filters: f })
   return (
-    <div className="picker">
+    <section className="picker">
       <div className="filters">
-        <input aria-label="Поиск по домену" placeholder="Поиск по домену" value={f.q} onChange={e => set('q', e.target.value)} />
-        <input type="number" aria-label="DR от" placeholder="DR от" value={f.drMin} onChange={e => set('drMin', e.target.value)} />
-        <input type="number" aria-label="DR до" placeholder="DR до" value={f.drMax} onChange={e => set('drMax', e.target.value)} />
-        <input type="number" aria-label="Трафик от" placeholder="Трафик от" value={f.trafficMin} onChange={e => set('trafficMin', e.target.value)} />
-        {[['country', 'Страна'], ['language', 'Язык'], ['category', 'Тематика']].map(([k, label]) => (
-          <select key={k} aria-label={label} value={f[k]} onChange={e => set(k, e.target.value)}>
-            <option value="">{label}: все</option>
-            {options(k).map(o => <option key={o}>{o}</option>)}
-          </select>
+        {Object.entries(labels).map(([k, label]) => (
+          <input
+            key={k}
+            aria-label={label}
+            placeholder={label}
+            value={f[k] || ''}
+            type={['drMin', 'drMax', 'trafficMin'].includes(k) ? 'number' : 'text'}
+            onChange={(e) => {
+              setF({ ...f, [k]: e.target.value })
+              setPage(1)
+            }}
+          />
         ))}
-        <button className="btn ghost sm" onClick={() => { setF(empty); setLimit(PAGE) }}>Сбросить фильтры</button>
+        <button
+          className="btn ghost sm"
+          onClick={() => {
+            setF({})
+            setPage(1)
+          }}
+        >
+          Сбросить фильтры
+        </button>
       </div>
+      {error && <p className="alert error">{error}</p>}
       <div className="picker-bar">
-        <span className="muted">Найдено: <b>{filtered.length}</b> · Выбрано: <b>{selected.length}</b></span>
-        <span className="row">
-          <button className="btn sm" onClick={selectAll} disabled={!filtered.length}>Выбрать все{filtered.length !== sites.length ? ' отфильтрованные' : ''} ({filtered.length})</button>
-          {selected.length > 0 && <button className="btn ghost sm" onClick={unselectFiltered}>Снять выбор</button>}
-        </span>
+        <span>Найдено {data?.total ?? '…'}</span>
+        <div className="row">
+          <button className="btn sm" disabled={busy || !data?.total} onClick={() => select(true)}>
+            Выбрать все по фильтру
+          </button>
+          <button className="btn ghost sm" disabled={busy || !data?.total} onClick={() => select(false)}>
+            Снять выбор по фильтру
+          </button>
+        </div>
       </div>
       <div className="table-wrap">
         <table>
           <thead>
             <tr>
-              <th className="w1"><input type="checkbox" checked={allChecked} onChange={() => (allChecked ? unselectFiltered() : selectAll())} aria-label="Выбрать все" /></th>
-              {th('domain', 'Сайт')}{th('dr', 'DR')}{th('traffic', 'Трафик')}{th('country', 'Страна')}{th('language', 'Язык')}{th('category', 'Тематика')}
+              <th></th>
+              {Object.entries(columns).map(([k, label]) => (
+                <th key={k}>
+                  <button
+                    className="btn ghost sm"
+                    onClick={() => {
+                      setSort(k)
+                      setDesc(k === sort ? !desc : false)
+                      setPage(1)
+                    }}
+                  >
+                    {label}
+                    {k === sort ? (desc ? ' ↓' : ' ↑') : ''}
+                  </button>
+                </th>
+              ))}
             </tr>
           </thead>
           <tbody>
-            {filtered.slice(0, limit).map(s => (
-              <tr key={s.id} className={sel.has(s.id) ? 'selected' : ''} onClick={() => toggle(s.id)}>
-                <td><input type="checkbox" checked={sel.has(s.id)} readOnly aria-label={s.domain} /></td>
-                <td className="domain">{s.domain}</td><td>{s.dr}</td><td>{fmtNum(s.traffic)}</td>
-                <td>{s.country}</td><td>{s.language}</td><td>{s.category}</td>
+            {data?.items.map((s) => (
+              <tr key={s.id}>
+                <td>
+                  <input
+                    aria-label={s.domain}
+                    type="checkbox"
+                    checked={s.selected}
+                    disabled={busy}
+                    onChange={(e) => select(e.target.checked, [s.id])}
+                  />
+                </td>
+                {Object.keys(columns).map((k) => (
+                  <td key={k}>{k === 'traffic' ? fmtNum(s[k]) : s[k]}</td>
+                ))}
               </tr>
             ))}
-            {!filtered.length && <tr><td colSpan="7" className="center muted">Ничего не найдено</td></tr>}
           </tbody>
         </table>
       </div>
-      {filtered.length > limit && <button className="btn ghost wide" onClick={() => setLimit(limit + PAGE)}>Показать ещё ({filtered.length - limit})</button>}
-    </div>
+      <div className="row">
+        <button className="btn sm" disabled={page === 1} onClick={() => setPage(page - 1)}>
+          Назад
+        </button>
+        <span>Страница {page}</span>
+        <button
+          className="btn sm"
+          disabled={!data || page * 50 >= data.total}
+          onClick={() => setPage(page + 1)}
+        >
+          Далее
+        </button>
+      </div>
+    </section>
   )
 }

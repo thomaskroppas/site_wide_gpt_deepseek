@@ -1,18 +1,12 @@
 import { Link, useNavigate } from 'react-router-dom'
-import { cartCount, emptyGroup, getCart, setCart } from '../api'
 import { useApp } from '../App'
 import { ask } from '../components/Dialog'
 
 export default function Home() {
-  const { config, refreshCart } = useApp()
+  const { config, startMode } = useApp()
   const nav = useNavigate()
   const startAuto = async () => {
-    const cart = getCart()
-    if (cart?.mode !== 'auto') {
-      if (cartCount(cart) && !(await ask('В корзине уже есть другой заказ. Заменить его?'))) return
-      setCart({ mode: 'auto', groups: [{ ...emptyGroup(), count: 1 }] })
-      refreshCart()
-    }
+    if (!(await startMode('auto'))) return
     nav('/cart')
   }
   return (
@@ -29,12 +23,16 @@ export default function Home() {
             <ol>
               <li>Откройте каталог и отметьте нужные сайты (можно «Выбрать все» по фильтру).</li>
               <li>Нажмите «Заказать».</li>
-              <li>В корзине укажите акцепторы и анкоры — доноры распределятся по ним <b>равномерно</b>.</li>
+              <li>
+                В корзине укажите акцепторы и анкоры — доноры распределятся по ним <b>равномерно</b>.
+              </li>
               <li>Проверьте корзину и оплатите.</li>
             </ol>
             <WayPrice price={config.price_per_link} min={config.min_total} />
           </div>
-          <Link to="/sites" className="btn primary">Перейти к сайтам</Link>
+          <Link to="/sites" className="btn primary">
+            Перейти к сайтам
+          </Link>
         </div>
         <div className="card way">
           <div className="way-body">
@@ -49,7 +47,9 @@ export default function Home() {
             </ol>
             <WayPrice price={config.price_per_link} min={config.min_total} />
           </div>
-          <Link to="/plan" className="btn primary">Указать акцепторы</Link>
+          <Link to="/plan" className="btn primary">
+            Указать акцепторы
+          </Link>
         </div>
         <div className="card way">
           <div className="way-body">
@@ -64,16 +64,33 @@ export default function Home() {
             </ol>
             <WayPrice price={config.price_auto} min={config.min_total} />
           </div>
-          <button className="btn primary" onClick={startAuto}>Авто-подбор</button>
+          <button className="btn primary" onClick={startAuto}>
+            Авто-подбор
+          </button>
         </div>
       </div>
       <div className="card steps">
         <h2>Что происходит после оплаты</h2>
         <div className="timeline">
-          <div><b>Ожидает оплаты</b><span>Переведите точную сумму на кошелёк из заказа — оплата определяется автоматически.</span></div>
-          <div><b>Оплачен</b><span>Мы получили платёж и передаём заказ в работу.</span></div>
-          <div><b>В работе</b><span>Ссылки размещаются, статус каждой видно в заказе.</span></div>
-          <div><b>Выполнен</b><span>В заказе появится отчёт со ссылками на страницы размещения.</span></div>
+          <div>
+            <b>Ожидает оплаты</b>
+            <span>
+              Переведите точную сумму на кошелёк из заказа — затем отправьте хэш транзакции на ручную
+              проверку.
+            </span>
+          </div>
+          <div>
+            <b>Оплачен</b>
+            <span>Мы получили платёж и передаём заказ в работу.</span>
+          </div>
+          <div>
+            <b>В работе</b>
+            <span>Ссылки размещаются, статус каждой видно в заказе.</span>
+          </div>
+          <div>
+            <b>Выполнен</b>
+            <span>В заказе появится отчёт со ссылками на страницы размещения.</span>
+          </div>
         </div>
       </div>
     </>
@@ -81,7 +98,13 @@ export default function Home() {
 }
 
 const WayPrice = ({ price, min }) => (
-  <p className="way-price">Цена: <b>${price}</b> за ссылку<span>Минимальный заказ — ${min}</span></p>
+  <p className="way-price">
+    Цена: <b>${price}</b> за ссылку<span>Минимальный заказ — ${min}</span>
+  </p>
 )
 
-const WayNum = ({ n }) => <span className="way-num" aria-hidden="true">{n}</span>
+const WayNum = ({ n }) => (
+  <span className="way-num" aria-hidden="true">
+    {n}
+  </span>
+)

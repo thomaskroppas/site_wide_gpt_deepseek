@@ -1,67 +1,128 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { api } from '../api'
 import { useApp } from '../App'
 
 export default function Login() {
-  const { signIn, config } = useApp()
-  const [mode, setMode] = useState('login')
-  const [email, setEmail] = useState('')
-  const [password, setPassword] = useState('')
+  const { config, signIn } = useApp()
+  const [link, setLink] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const tgRef = useRef(null)
-
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
   useEffect(() => {
-    if (!config.telegram_bot || !tgRef.current) return
-    window.onTelegramAuth = data => api('/auth/telegram', { method: 'POST', body: data }).then(signIn).catch(e => setError(e.message))
-    const s = document.createElement('script')
-    s.src = 'https://telegram.org/js/telegram-widget.js?22'
-    s.async = true
-    Object.entries({ 'data-telegram-login': config.telegram_bot, 'data-size': 'large', 'data-radius': '10', 'data-onauth': 'onTelegramAuth(user)', 'data-request-access': 'write' })
-      .forEach(([k, v]) => s.setAttribute(k, v))
-    tgRef.current.replaceChildren(s)
-  }, [config.telegram_bot]) // eslint-disable-line react-hooks/exhaustive-deps
-
-  const submit = async e => {
-    e.preventDefault()
-    setError(''); setBusy(true)
-    try { signIn(await api(`/auth/${mode}`, { method: 'POST', body: { email, password } })) }
-    catch (err) { setError(err.message) }
-    finally { setBusy(false) }
+    if (!link) return
+    let live = true,
+      timer
+    async function poll() {
+      try {
+        const result = await api('/auth/challenge/poll', { method: 'POST' })
+        if (!live) return
+        if (result.user) return signIn(result)
+        timer = setTimeout(poll, 2000)
+      } catch (e) {
+        if (live) {
+          setError(e.message)
+          setLink('')
+        }
+      }
+    }
+    timer = setTimeout(poll, 1500)
+    return () => {
+      live = false
+      clearTimeout(timer)
+    }
+  }, [link])
+  async function action(fn) {
+    setBusy(true)
+    setError('')
+    try {
+      await fn()
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setBusy(false)
+    }
   }
-
   return (
-    <div className="auth-page">
-      <div className="auth-side">
-        <div className="logo big"><span className="logo-mark">↗</span> Sitewide</div>
-        <h1>Сквозные ссылки без лишних шагов</h1>
-        <ul className="checks">
-          <li>Каталог проверенных сайтов-доноров с фильтрами</li>
-          <li>Анкоры и акцепторы — прямо в корзине</li>
-          <li>Оплата USDT TRC20, подтверждение автоматически</li>
-          <li>Отчёт о размещении в личном кабинете</li>
-        </ul>
-        <p className="muted small">Для работы нужен только email или Telegram — никаких лишних данных.</p>
-      </div>
-      <div className="auth-card card">
-        <div className="tabs">
-          <button className={mode === 'login' ? 'active' : ''} onClick={() => setMode('login')}>Вход</button>
-          <button className={mode === 'register' ? 'active' : ''} onClick={() => setMode('register')}>Регистрация</button>
+    <main className="auth-page">
+      <section className="auth-side">
+        <div className="logo big">
+          <span className="logo-mark">↗</span> Sitewide
         </div>
-        <form onSubmit={submit} className="stack">
-          <label>Email<input type="email" required value={email} onChange={e => setEmail(e.target.value)} autoComplete="email" /></label>
-          <label>Пароль<input type="password" required minLength={8} value={password} onChange={e => setPassword(e.target.value)}
-            autoComplete={mode === 'login' ? 'current-password' : 'new-password'} placeholder={mode === 'register' ? 'Минимум 8 символов' : ''} /></label>
-          {error && <div className="alert error">{error}</div>}
-          <button className="btn primary" disabled={busy}>{mode === 'login' ? 'Войти' : 'Зарегистрироваться'}</button>
-        </form>
-        {config.telegram_bot && (
+        <h1>Сквозные ссылки</h1>
+        <p>Каталог сайтов, оформление заказов и прогресс размещений.</p>
+      </section>
+      <section className="auth-card card stack">
+        <h2>Вход в личный кабинет</h2>
+        {link ? (
           <>
-            <div className="divider"><span>или</span></div>
-            <div ref={tgRef} className="tg-widget" />
+            <p>Откройте бота и подтвердите вход. Эта вкладка обновится автоматически.</p>
+            <a className="btn primary" href={link} target="_blank" rel="noreferrer">
+              Открыть Telegram
+            </a>
+            <button
+              className="btn ghost"
+              onClick={() =>
+                action(async () => {
+                  await api('/auth/challenge/cancel', { method: 'POST' })
+                  setLink('')
+                })
+              }
+            >
+              Отменить вход
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              className="btn primary"
+              disabled={!config.telegram_ready || busy}
+              onClick={() =>
+                action(async () => setLink((await api('/auth/challenge', { method: 'POST' })).link))
+              }
+            >
+              Войти через Telegram
+            </button>
+            {!config.telegram_ready && <p className="muted">Telegram-бот пока не настроен.</p>}
           </>
         )}
-      </div>
-    </div>
+        {config.dev_admin && (
+          <details>
+            <summary>Локальный вход администратора</summary>
+            <form
+              className="stack"
+              onSubmit={(e) => {
+                e.preventDefault()
+                action(async () =>
+                  signIn(await api('/auth/login', { method: 'POST', body: { email, password } })),
+                )
+              }}
+            >
+              <label>
+                Email администратора
+                <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
+              </label>
+              <label>
+                Пароль
+                <input
+                  type="password"
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                />
+              </label>
+              <button className="btn" disabled={busy}>
+                Войти
+              </button>
+            </form>
+          </details>
+        )}
+        {error && (
+          <p className="alert error" role="alert">
+            {error}
+          </p>
+        )}
+      </section>
+    </main>
   )
 }

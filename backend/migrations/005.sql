@@ -1,0 +1,15 @@
+ALTER TABLE users ADD COLUMN reminders BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE carts ADD COLUMN last_interaction TIMESTAMP;
+ALTER TABLE orders ADD COLUMN parameters JSON;
+ALTER TABLE orders ADD COLUMN auto_whole BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN discount NUMERIC(12,2);
+ALTER TABLE order_items ADD COLUMN original_domain VARCHAR(255);
+ALTER TABLE order_items ADD COLUMN replaced_at TIMESTAMP;
+ALTER TABLE assignments ADD COLUMN row_key VARCHAR(40);
+CREATE UNIQUE INDEX ux_row_key ON assignments(row_key);
+ALTER TABLE supplier_batches ADD COLUMN sheet_id INTEGER;
+ALTER TABLE supplier_batches ADD COLUMN structure JSON;
+ALTER TABLE supplier_batches ADD COLUMN create_attempted BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE supplier_batches ADD COLUMN initialized BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE INDEX ix_sites_active_dr ON sites(is_active,dr,id);
+CREATE INDEX ix_sites_geo ON sites(country,language,category);

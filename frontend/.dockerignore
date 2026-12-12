@@ -1,2 +1,13 @@
-node_modules
-dist
+*
+!Dockerfile
+!package.json
+!package-lock.json
+!vite.config.js
+!nginx.conf
+!index.html
+!src
+!src/**
+.env*
+**/.env*
+**/*.key
+**/*.pem

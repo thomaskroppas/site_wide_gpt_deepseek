@@ -4,5 +4,8 @@ sqlalchemy==2.1.1
 psycopg2-binary==2.9.13
 httpx==0.28.1
 bcrypt==4.3.0
-PyJWT==2.10.1
 pytest==8.4.2
+networkx==3.7
+cryptography==51.0.1
+openpyxl==3.1.5
+defusedxml==0.7.1

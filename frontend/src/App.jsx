@@ -1,6 +1,6 @@
-import { createContext, useContext, useEffect, useState } from 'react'
+import { createContext, useContext, useEffect, useRef, useState } from 'react'
 import { Navigate, NavLink, Route, Routes, useNavigate } from 'react-router-dom'
-import { api, cartCount, getCart, setStorageUser } from './api'
+import { api } from './api'
 import Login from './pages/Login'
 import Home from './pages/Home'
 import Sites from './pages/Sites'
@@ -9,42 +9,154 @@ import Cart from './pages/Cart'
 import Orders from './pages/Orders'
 import Order from './pages/Order'
 import Admin from './pages/Admin'
+import { Overview, LinksTable, Projects, Payments } from './pages/Cabinet'
 import About from './pages/About'
-import Dialogs from './components/Dialog'
+import Dialogs, { ask, notify } from './components/Dialog'
 
 const Ctx = createContext(null)
 export const useApp = () => useContext(Ctx)
 
 export default function App() {
   const [user, setUserState] = useState(null)
-  const setUser = u => { setStorageUser(u?.id); setUserState(u) }
+  const setUser = (u) => {
+    if (u?.theme) document.documentElement.dataset.theme = u.theme
+    setUserState(u)
+  }
   const [config, setConfig] = useState(null)
   const [ready, setReady] = useState(false)
+  const [syncError, setSyncError] = useState('')
   const [fatal, setFatal] = useState('')
-  const [, setTick] = useState(0)
-  const refreshCart = () => setTick(t => t + 1)
+  const [cart, setCart] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const queue = useRef(Promise.resolve())
+  const pending = useRef(0)
+  const localEdits = useRef(new Map())
+  const updateCart = (value) => setCart((old) => (!old || value.version >= old.version ? value : old))
+  const reloadCart = () => api('/cart').then(updateCart)
+  const change = (patch) => {
+    const baseVersion = cart.version
+    pending.current++
+    setBusy(true)
+    const save = async () => {
+      let version = baseVersion
+      // Only a field edit acknowledged in this tab can advance another local edit.
+      while (localEdits.current.has(version)) version = localEdits.current.get(version)
+      try {
+        const updated = await api('/cart', { method: 'PATCH', body: { ...patch, version } })
+        if (patch.op === 'group' && updated.version > version)
+          localEdits.current.set(version, updated.version)
+        if (localEdits.current.size > 100) localEdits.current.delete(localEdits.current.keys().next().value)
+        updateCart(updated)
+        return true
+      } catch (e) {
+        if (e.detail?.cart) updateCart(e.detail.cart)
+        notify(e.detail?.message || e.message)
+        return false
+      } finally {
+        if (--pending.current === 0) setBusy(false)
+      }
+    }
+    queue.current = queue.current.then(save, save)
+    return queue.current
+  }
+  const startMode = async (mode) => {
+    if (cart.mode === mode) return true
+    if (cart.mode && !(await ask('Заменить текущую корзину?'))) return false
+    return change({ op: 'mode', mode })
+  }
+  useEffect(() => {
+    if (!user) return
+    let live = true,
+      fallback,
+      stream
+    const refresh = () =>
+      api('/cart')
+        .then((x) => {
+          if (live) {
+            updateCart(x)
+            setSyncError('')
+          }
+        })
+        .catch((e) => live && setSyncError(e.message))
+    const poll = () => {
+      if (!fallback) fallback = setInterval(refresh, 5000)
+    }
+    refresh()
+    if (window.EventSource) {
+      stream = new EventSource('/api/cart/events')
+      stream.onmessage = refresh
+      stream.onopen = () => {
+        clearInterval(fallback)
+        fallback = null
+        refresh()
+      }
+      stream.onerror = poll
+    } else poll()
+    window.addEventListener('focus', refresh)
+    return () => {
+      live = false
+      stream?.close()
+      clearInterval(fallback)
+      window.removeEventListener('focus', refresh)
+    }
+  }, [user?.id])
 
   useEffect(() => {
-    api('/config').then(setConfig).catch(e => setFatal(e.message))
-    // другая вкладка: сменилась учётка — перечитываем всё, поменялась корзина — обновляем счётчик
-    const onStorage = e => (e.key === 'token' ? window.location.reload() : setTick(t => t + 1))
-    window.addEventListener('storage', onStorage)
-    if (!localStorage.getItem('token')) setReady(true)
-    else api('/me').then(setUser).catch(() => {}).finally(() => setReady(true))
-    return () => window.removeEventListener('storage', onStorage)
+    api('/config')
+      .then(setConfig)
+      .catch((e) => setFatal(e.message))
+    api('/me')
+      .then(setUser)
+      .catch((e) => {
+        if (e.status !== 401) setFatal(e.message)
+      })
+      .finally(() => setReady(true))
+    const channel = new BroadcastChannel('sitewide-auth')
+    channel.onmessage = () => window.location.reload()
+    return () => channel.close()
   }, [])
 
-  const signIn = ({ token, user }) => { localStorage.setItem('token', token); setUser(user) }
-  const signOut = () => { localStorage.removeItem('token'); setUser(null) }
+  const announce = () => {
+    const ch = new BroadcastChannel('sitewide-auth')
+    ch.postMessage('changed')
+    ch.close()
+  }
+  const signIn = ({ user }) => {
+    setUser(user)
+    announce()
+  }
+  const signOut = async () => {
+    try {
+      await api('/auth/logout', { method: 'POST' })
+    } catch (e) {
+      notify(e.message)
+      return
+    }
+    announce()
+    window.location.replace('/')
+  }
 
-  if (fatal) return <div className="center alert error">Не удалось загрузить приложение: {fatal}. Обновите страницу.</div>
-  if (!ready || !config) return <div className="center muted">Загрузка…</div>
+  if (fatal)
+    return (
+      <div className="center alert error">Не удалось загрузить приложение: {fatal}. Обновите страницу.</div>
+    )
+  if (!ready || !config || (user && !cart))
+    return <div className="center muted">{syncError || 'Загрузка…'}</div>
   return (
-    <Ctx.Provider value={{ user, config, signIn, signOut, refreshCart }}>
+    <Ctx.Provider value={{ user, config, signIn, signOut, cart, change, startMode, busy, reloadCart }}>
       {user ? (
         <Shell>
+          {syncError && (
+            <p className="alert" role="status">
+              Обновление корзины задерживается. Повторяем запрос.
+            </p>
+          )}
           <Routes>
             <Route path="/" element={<Home />} />
+            <Route path="/overview" element={<Overview />} />
+            <Route path="/links" element={<LinksTable />} />
+            <Route path="/projects" element={<Projects />} />
+            <Route path="/payments" element={<Payments />} />
             <Route path="/sites" element={<Sites />} />
             <Route path="/plan" element={<Plan />} />
             <Route path="/cart" element={<Cart />} />
@@ -56,7 +168,9 @@ export default function App() {
           </Routes>
         </Shell>
       ) : (
-        <Routes><Route path="*" element={<Login />} /></Routes>
+        <Routes>
+          <Route path="*" element={<Login />} />
+        </Routes>
       )}
       <Dialogs />
     </Ctx.Provider>
@@ -64,43 +178,105 @@ export default function App() {
 }
 
 function Shell({ children }) {
-  const { user, signOut } = useApp()
+  const { user, signOut, cart, config } = useApp()
   const nav = useNavigate()
-  const count = cartCount(getCart())
+  const count = cart.count
+  useEffect(() => {
+    if (!count) return
+    let last = 0
+    const active = () => {
+      if (Date.now() - last > 60000) {
+        last = Date.now()
+        api('/cart/activity', { method: 'POST' }).catch(() => {})
+      }
+    }
+    window.addEventListener('keydown', active)
+    window.addEventListener('pointerdown', active)
+    return () => {
+      window.removeEventListener('keydown', active)
+      window.removeEventListener('pointerdown', active)
+    }
+  }, [!!count])
   return (
     <div className="shell">
       <aside className="sidebar">
-        <NavLink to="/" className="logo"><span className="logo-mark">↗</span> Sitewide</NavLink>
+        <NavLink to="/" className="logo">
+          <span className="logo-mark">↗</span> Sitewide
+        </NavLink>
         <nav>
-          <NavLink to="/" end>Главная</NavLink>
+          <NavLink to="/" end>
+            Главная
+          </NavLink>
           <NavLink to="/sites">Каталог сайтов</NavLink>
           <NavLink to="/plan">Сквозные ссылки</NavLink>
           {!user.is_admin && <NavLink to="/orders">Мои заказы</NavLink>}
-          <NavLink to="/cart" aria-label={count ? `Корзина, ${count}` : 'Корзина'}>Корзина{count > 0 && <b className="count">{count}</b>}</NavLink>
+          {!user.is_admin && (
+            <>
+              <NavLink to="/overview">Обзор</NavLink>
+              <NavLink to="/links">Мои ссылки</NavLink>
+              <NavLink to="/projects">Мои проекты</NavLink>
+              <NavLink to="/payments">Платежи</NavLink>
+            </>
+          )}
+          {config.telegram_bot && (
+            <a href={`https://t.me/${config.telegram_bot}?start=support`} target="_blank" rel="noreferrer">
+              Поддержка
+            </a>
+          )}
+          <NavLink to="/cart" aria-label={count ? `Корзина, ${count}` : 'Корзина'}>
+            Корзина{count > 0 && <b className="count">{count}</b>}
+          </NavLink>
           {user.is_admin && <NavLink to="/admin">Админка</NavLink>}
         </nav>
         <div className="sidebar-user">
-          <span className="avatar">{(user.email || user.telegram_username || 'T')[0].toUpperCase()}</span>
-          <span className="small break">{user.email || (user.telegram_username ? '@' + user.telegram_username : 'Telegram')}</span>
-          <button className="btn ghost sm" onClick={() => { signOut(); nav('/') }}>Выйти</button>
+          {user.avatar ? (
+            <img className="avatar" alt="" src="/api/me/avatar" />
+          ) : (
+            <span className="avatar">
+              {(user.display_name || user.email || user.telegram_username || 'T')[0].toUpperCase()}
+            </span>
+          )}
+          <span className="small break">
+            {user.display_name ||
+              user.email ||
+              (user.telegram_username ? '@' + user.telegram_username : 'Telegram')}
+          </span>
+          <button
+            className="btn ghost sm"
+            onClick={() => {
+              signOut()
+              nav('/')
+            }}
+          >
+            Выйти
+          </button>
         </div>
         <ThemeToggle />
-        <NavLink to="/about" className="btn ghost sm">О нас</NavLink>
+        <NavLink to="/about" className="btn ghost sm">
+          О нас
+        </NavLink>
       </aside>
-      <main className="container">
-        {children}
-      </main>
+      <main className="container">{children}</main>
     </div>
   )
 }
 
 function ThemeToggle() {
   const [theme, setTheme] = useState(document.documentElement.dataset.theme)
-  const toggle = () => {
+  const toggle = async () => {
     const t = theme === 'dark' ? 'light' : 'dark'
+    try {
+      await api('/me/theme', { method: 'PATCH', body: { theme: t } })
+    } catch (e) {
+      notify(e.message)
+      return
+    }
     document.documentElement.dataset.theme = t
-    localStorage.setItem('theme', t)
     setTheme(t)
   }
-  return <button className="btn ghost sm theme-toggle" onClick={toggle}>{theme === 'dark' ? '☀ Светлая тема' : '☾ Тёмная тема'}</button>
+  return (
+    <button className="btn ghost sm theme-toggle" onClick={toggle}>
+      {theme === 'dark' ? '☀ Светлая тема' : '☾ Тёмная тема'}
+    </button>
+  )
 }

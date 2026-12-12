@@ -1,23 +1,32 @@
 #!/usr/bin/env bash
-# Локальный запуск без Docker: один процесс uvicorn отдаёт API и собранный фронтенд.
 set -euo pipefail
 cd "$(dirname "$0")"
+umask 077
 if [ ! -f .env ]; then
-  pw="$(openssl rand -hex 8)"
-  sed -e "s/^SECRET_KEY=.*/SECRET_KEY=$(openssl rand -hex 32)/" -e "s/^ADMIN_PASSWORD=.*/ADMIN_PASSWORD=$pw/" .env.example > .env
-  echo "Создан .env. Вход администратора: $(grep ^ADMIN_EMAIL= .env | cut -d= -f2) / $pw"
+  python3 - <<'PY'
+import secrets
+from pathlib import Path
+lines=Path(".env.example").read_text().splitlines()
+with open(".env","x") as f:
+    for line in lines:
+        if line.startswith(("SECRET_KEY=","ADMIN_PASSWORD=")):
+            line=line.split("=")[0]+"="+secrets.token_urlsafe(32)
+        print(line,file=f)
+PY
+  echo "Создан локальный .env с правами владельца."
 fi
-set -a; . ./.env; set +a
+set -a
+. ./.env
+set +a
+export APP_ENV="${APP_ENV:-development}"
+export SITE_URL="${SITE_URL:-http://localhost:${PORT:-8710}}"
+export DATABASE_URL="${DATABASE_URL:-sqlite:///./data.db}"
 PORT="${PORT:-8710}"
-
-[ -d .venv ] || python3 -m venv .venv
-.venv/bin/pip install -q -r backend/requirements.txt
-(cd frontend && { [ -d node_modules ] || npm install --silent; } && npm run build --silent)
-
 if lsof -iTCP:"$PORT" -sTCP:LISTEN -nP >/dev/null 2>&1; then
-  echo "Порт $PORT занят — укажите другой PORT в .env"; exit 1
+  echo "Порт $PORT занят. Укажите свободный PORT и соответствующий SITE_URL в .env."; exit 1
 fi
-cd backend
-export DATABASE_URL="${DATABASE_URL/sqlite:\/\/\/.\//sqlite:///../}"
-echo "Sitewide: http://127.0.0.1:$PORT"
-exec ../.venv/bin/uvicorn main:app --host 127.0.0.1 --port "$PORT"
+[ -d .venv ] || python3 -m venv .venv
+.venv/bin/python -m pip install -q -r backend/requirements.txt
+(cd frontend && { [ -d node_modules ] || npm ci --silent; } && npm run build --silent)
+echo "Sitewide: $SITE_URL"
+exec .venv/bin/python -m uvicorn main:app --app-dir backend --no-access-log --host 127.0.0.1 --port "$PORT"

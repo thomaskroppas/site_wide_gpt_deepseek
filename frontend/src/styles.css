@@ -253,3 +253,8 @@ tr.editing td input, tr.editing td select { width: 100%; min-width: 56px; }
   .progress { flex-direction: column; }
   .sticky-bar { width: calc(100% - 24px); justify-content: space-between; }
 }
+
+.date-chart { display:flex; align-items:flex-end; overflow-x:auto; gap:.75rem; padding:.75rem 0 }
+.date-chart > div { display:grid; justify-items:center; flex:none; gap:.3rem }
+.date-chart i { width:2rem; background:currentColor; opacity:.65; border-radius:3px }
+.sidebar nav { overflow:auto; min-height:5rem }

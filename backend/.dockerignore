@@ -1,4 +1,7 @@
-__pycache__
-*.db
-*.db-*
-test_app.py
+*
+!Dockerfile
+!requirements.txt
+!*.py
+test*.py
+!migrations
+!migrations/*.sql
