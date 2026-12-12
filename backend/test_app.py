@@ -61,6 +61,16 @@ def test_full_flow(monkeypatch):
 
         assert c.get("/api/admin/orders", headers=u).status_code == 403
         a = auth(c, "admin@test.io", "adminpass1")
+        path = f"/api/orders/{o['id']}"
+        admin_path = f"/api/admin/orders/{o['id']}"
+        assert c.patch(admin_path, headers=a, json={"admin_note": "internal"}).json()["admin_note"] == "internal"
+        assert c.get(admin_path, headers=a).json()["admin_note"] == "internal"
+        assert c.get(admin_path, headers=u).status_code == 403
+        assert c.get(path, headers=a).status_code == 404
+        assert c.post(path + "/cancel", headers=a).status_code == 404
+        for response in (c.get(path, headers=u), c.get("/api/orders", headers=u)):
+            assert response.headers["Cache-Control"] == "no-store"
+            assert "admin_note" not in response.text
         item = o["items"][0]["id"]
         r = c.patch(f"/api/admin/items/{item}", headers=a, json={"status": "placed", "placed_url": "https://d.com/"}).json()
         assert r["items"][0]["status"] == "placed"

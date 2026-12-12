@@ -59,7 +59,6 @@ export default function Order() {
         </div>
       )}
       {['cancelled', 'expired'].includes(o.status) && <div className="alert">Заказ {o.status === 'expired' ? 'не был оплачен вовремя' : 'отменён'}. <Link to="/sites">Оформить новый</Link></div>}
-      {o.admin_note && <div className="alert info"><b>Комментарий менеджера:</b> {o.admin_note}</div>}
 
       <div className="card flush">
         <div className="pad group-head"><h3>Состав заказа</h3><span className="muted">{o.links_count} × ${o.price_per_link} = <b>${o.total}</b></span></div>

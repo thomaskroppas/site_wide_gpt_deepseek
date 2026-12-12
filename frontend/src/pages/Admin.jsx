@@ -62,7 +62,7 @@ function AdminOrder() {
   const [domains, setDomains] = useState([])
   const [msg, setMsg] = useState('')
   useEffect(() => {
-    api(`/orders/${id}`).then(x => { setO(x); setNote(x.admin_note || '') }).catch(e => notify(e.message))
+    api(`/admin/orders/${id}`).then(x => { setO(x); setNote(x.admin_note || '') }).catch(e => notify(e.message))
     api('/admin/sites').then(s => setDomains(s.filter(x => x.is_active).map(x => x.domain))).catch(e => notify(e.message))
   }, [id])
   if (!o) return <div className="muted">Загрузка…</div>
@@ -76,7 +76,6 @@ function AdminOrder() {
         <div className="group-head">
           <h2>Заказ #{o.id} <span className={`badge ${o.status}`}>{STATUS[o.status]}</span></h2>
           <span className="row">
-            {o.status === 'awaiting_payment' && <button className="btn sm" onClick={() => api(`/orders/${id}/check`, { method: 'POST' }).then(setO).catch(e => notify(e.message))}>Проверить оплату</button>}
             <button className="btn sm" onClick={() => download(`/admin/orders/${id}/csv`, `order-${id}.csv`).catch(e => notify(e.message))}>CSV для поставщика</button>
           </span>
         </div>

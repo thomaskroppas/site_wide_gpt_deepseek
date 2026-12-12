@@ -199,9 +199,8 @@ def unique_amount(db: Session, total: Decimal) -> Decimal:
 def order_out(o: Order, full=True) -> dict:
     d = {"id": o.id, "status": o.status, "mode": o.mode, "links_count": o.links_count,
          "price_per_link": o.price_per_link, "total": float(o.total), "pay_amount": f"{o.pay_amount:.3f}",
-         "tx_id": o.tx_id, "paid_at": o.paid_at, "created_at": o.created_at, "admin_note": o.admin_note,
-         "expires_at": o.created_at + ORDER_TTL, "wallet": WALLET,
-         "user": o.user.email or (f"@{o.user.telegram_username}" if o.user.telegram_username else f"tg:{o.user.telegram_id}")}
+         "tx_id": o.tx_id, "paid_at": o.paid_at, "created_at": o.created_at,
+         "expires_at": o.created_at + ORDER_TTL, "wallet": WALLET}
     if full:
         db = object_session(o)
         q = db.query(OrderItem).filter(OrderItem.order_id == o.id)
@@ -211,6 +210,11 @@ def order_out(o: Order, full=True) -> dict:
                        "status": i.status, "placed_url": i.placed_url}
                       for i in q.options(joinedload(OrderItem.site)).order_by(OrderItem.id).limit(ITEMS_SHOWN)]
     return d
+
+
+def admin_order_out(o: Order, full=True) -> dict:
+    contact = o.user.email or (f"@{o.user.telegram_username}" if o.user.telegram_username else f"tg:{o.user.telegram_id}")
+    return {**order_out(o, full), "user": contact, "admin_note": o.admin_note}
 
 
 def check_payments(db: Session, only: Order | None = None) -> None:
@@ -306,6 +310,14 @@ async def lifespan(_):
 
 
 app = FastAPI(title="Sitewide", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def private_api_responses(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.middleware("http")
@@ -411,8 +423,8 @@ def create_order(data: OrderIn, user: User = Depends(current_user), db: Session 
 
 
 def own_order(oid: int, user: User, db: Session) -> Order:
-    o = db.get(Order, oid, options=[joinedload(Order.user)])
-    if not o or (o.user_id != user.id and not user.is_admin):
+    o = db.query(Order).filter_by(id=oid, user_id=user.id).one_or_none()
+    if not o:
         raise HTTPException(404, "Заказ не найден")
     return o
 
@@ -451,12 +463,24 @@ def cancel_order(oid: int, user: User = Depends(current_user), db: Session = Dep
 
 # ── Admin ─────────────────────────────────────────────────────────────────────
 
+def require_admin_order(oid: int, db: Session) -> Order:
+    order = db.get(Order, oid)
+    if order is None:
+        raise HTTPException(404, "Заказ не найден")
+    return order
+
+
+@app.get("/api/admin/orders/{oid}")
+def admin_get_order(oid: int, _: User = Depends(admin_user), db: Session = Depends(get_db)):
+    return admin_order_out(require_admin_order(oid, db))
+
+
 @app.get("/api/admin/orders")
 def admin_orders(status: str = "", _: User = Depends(admin_user), db: Session = Depends(get_db)):
     q = db.query(Order).options(joinedload(Order.user)).order_by(Order.id.desc())
     if status:
         q = q.filter(Order.status == status)
-    return [order_out(o, False) for o in q.limit(500)]
+    return [admin_order_out(o, False) for o in q.limit(500)]
 
 
 class OrderPatch(BaseModel):
@@ -466,7 +490,7 @@ class OrderPatch(BaseModel):
 
 @app.patch("/api/admin/orders/{oid}")
 def admin_patch_order(oid: int, p: OrderPatch, admin: User = Depends(admin_user), db: Session = Depends(get_db)):
-    o = own_order(oid, admin, db)
+    o = require_admin_order(oid, db)
     notify = None
     with PAYMENT_LOCK:
         db.refresh(o)
@@ -486,7 +510,7 @@ def admin_patch_order(oid: int, p: OrderPatch, admin: User = Depends(admin_user)
         db.commit()
     if notify:
         tg.send(o.user.telegram_id, notify)
-    return order_out(o)
+    return admin_order_out(o)
 
 
 class ItemPatch(BaseModel):
@@ -516,12 +540,12 @@ def admin_patch_item(iid: int, p: ItemPatch, _: User = Depends(admin_user), db: 
         i.site_id, i.status = s.id, "pending"
     db.commit()
     db.refresh(i)
-    return order_out(db.get(Order, i.order_id))
+    return admin_order_out(db.get(Order, i.order_id))
 
 
 @app.get("/api/admin/orders/{oid}/csv")
 def admin_order_csv(oid: int, admin: User = Depends(admin_user), db: Session = Depends(get_db)):
-    o = own_order(oid, admin, db)
+    o = require_admin_order(oid, db)
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["Донор", "Акцептор", "Анкор", "Дата с", "Дата по"])
