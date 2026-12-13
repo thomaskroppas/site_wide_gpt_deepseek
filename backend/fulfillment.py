@@ -39,40 +39,6 @@ from planning import allocations, auto_sites
 router = APIRouter(prefix="/api/admin", dependencies=[Depends(admin_user)])
 
 
-class SupplierData(BaseModel):
-    name: str = Field(min_length=1, max_length=255)
-    contact: str = Field("", max_length=255)
-    note: str = Field("", max_length=4000)
-    active: bool = True
-    priority: int = Field(0, ge=0, le=1000000)
-
-
-def supplier_out(s):
-    return {"id": s.id, **{k: getattr(s, k) for k in SupplierData.model_fields}}
-
-
-@router.get("/suppliers")
-def suppliers(db: Session = Depends(get_db)):
-    return [supplier_out(s) for s in db.query(Supplier).order_by(Supplier.priority, Supplier.id)]
-
-
-@router.post("/suppliers")
-@router.put("/suppliers/{sid}")
-def save_supplier(
-    p: SupplierData, sid: int | None = None, user: User = Depends(admin_user), db: Session = Depends(get_db)
-):
-    s = db.get(Supplier, sid) if sid else Supplier()
-    if not s:
-        raise HTTPException(404)
-    for k, v in p.model_dump().items():
-        setattr(s, k, v)
-    db.add(s)
-    db.flush()
-    audit(db, user.id, "supplier.edit", s.id)
-    db.commit()
-    return supplier_out(s)
-
-
 class PriceImport(BaseModel):
     text: str = Field("", max_length=2_000_000)
     xlsx: str | None = Field(None, max_length=2_700_000)
@@ -81,8 +47,70 @@ class PriceImport(BaseModel):
     apply: bool = False
 
 
+class SupplierData(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    contact: str = Field("", max_length=255)
+    note: str = Field("", max_length=4000)
+    active: bool = True
+    offers: PriceImport | None = None
+    request_key: str | None = Field(None, pattern=r"^[a-zA-Z0-9-]{16,64}$")
+
+
+def supplier_out(s):
+    return {"id": s.id, **{k: getattr(s, k) for k in ("name", "contact", "note", "active")}}
+
+
+@router.get("/suppliers")
+def suppliers(db: Session = Depends(get_db)):
+    return [supplier_out(s) for s in db.query(Supplier).order_by(Supplier.id)]
+
+
+@router.post("/suppliers")
+@router.put("/suppliers/{sid}")
+def save_supplier(
+    p: SupplierData, sid: int | None = None, user: User = Depends(admin_user), db: Session = Depends(get_db)
+):
+    from db import Job
+
+    receipt = None
+    if not sid and p.request_key:
+        key = f"supplier:{user.id}:{p.request_key}"
+        from sqlalchemy.dialects import postgresql, sqlite
+
+        dialect = postgresql if db.bind.dialect.name == "postgresql" else sqlite
+        saved = db.execute(
+            dialect.insert(Job)
+            .values(key=key, kind="supplier_create", payload={}, state="done", due=now())
+            .on_conflict_do_nothing(index_elements=["key"])
+        ).rowcount
+        receipt = db.get(Job, key)
+        if not saved:
+            return supplier_out(db.get(Supplier, receipt.payload["id"]))
+    s = db.get(Supplier, sid) if sid else Supplier()
+    if not s:
+        raise HTTPException(404)
+    for k, v in p.model_dump(exclude={"offers", "request_key"}).items():
+        setattr(s, k, v)
+    db.add(s)
+    db.flush()
+    if receipt:
+        receipt.payload = {"id": s.id}
+    if p.offers:
+        import_prices(s.id, p.offers.model_copy(update={"apply": True}), user, db)
+    audit(db, user.id, "supplier.edit", s.id)
+    db.commit()
+    return supplier_out(s)
+
+
 @router.post("/suppliers/{sid}/offers")
 def prices(sid: int, p: PriceImport, user: User = Depends(admin_user), db: Session = Depends(get_db)):
+    result = import_prices(sid, p, user, db)
+    if p.apply:
+        db.commit()
+    return result
+
+
+def import_prices(sid, p, user, db):
     from main import clean_domain
 
     if not db.get(Supplier, sid):
@@ -121,15 +149,21 @@ def prices(sid: int, p: PriceImport, user: User = Depends(admin_user), db: Sessi
                 }
             )
         except (ValueError, ArithmeticError) as e:
-            errors.append(f"Строка {line}: " + (str(e) if isinstance(e, ValueError) else "некорректная цена"))
+            errors.append(
+                f"Строка {line}: " + (str(e) if isinstance(e, ValueError) else "некорректная цена")
+            )
     if p.apply:
         if errors or not result:
-            raise HTTPException(422, "Исправьте ошибки предпросмотра")
+            raise HTTPException(422, "\n".join(errors[:25]) or "Пустой прайс")
         for r in result:
             o = old.get(r["site_id"]) or Offer(supplier_id=sid, site_id=r["site_id"])
             if o.price != Decimal(r["price"]) or not o.active:
                 audit(
-                    db, user.id, "offer.price", f"{sid}/{o.site_id}", json.dumps([r["previous"], r["price"]])
+                    db,
+                    user.id,
+                    "offer.price",
+                    f"{sid}/{o.site_id}",
+                    json.dumps([r["previous"], r["price"]]),
                 )
             o.price, o.active = Decimal(r["price"]), True
             db.add(o)
@@ -138,7 +172,6 @@ def prices(sid: int, p: PriceImport, user: User = Depends(admin_user), db: Sessi
                 if site not in seen and o.active:
                     o.active = False
                     audit(db, user.id, "offer.deactivate", f"{sid}/{site}")
-        db.commit()
     return {"rows": result, "errors": errors, "removed": len(set(old) - seen) if p.remove_missing else 0}
 
 
@@ -176,7 +209,9 @@ def order_plans(db, order):
             json.dumps([(i, *v) for i, v in sorted(plan.items())], default=str).encode()
         ).hexdigest()
         plans[name] = {
-            "positions": [{"item_id": i, "supplier_id": s, "cost": p} for i, (s, p) in sorted(plan.items())],
+            "positions": [
+                {"item_id": i, "supplier_id": s, "cost": p} for i, (s, p) in sorted(plan.items())
+            ],
             "suppliers": groups,
             "cost": cost,
             "profit": order.total - cost,
@@ -322,6 +357,8 @@ def approve(oid: int, p: Approve, user: User = Depends(admin_user), db: Session 
 
 
 def batch_out(db, b):
+    from main import DEMO_LOCAL
+
     cost = db.query(func.sum(Assignment.cost)).filter_by(batch_id=b.id).scalar() or Decimal(0)
     cost += db.query(func.sum(AssignmentHistory.incurred)).filter_by(batch_id=b.id).scalar() or Decimal(0)
     return {
@@ -332,7 +369,11 @@ def batch_out(db, b):
         "cost": cost,
         "state": b.sheet_state,
         "url": (
-            f"https://docs.google.com/spreadsheets/d/{b.file_id}/edit"
+            (
+                f"/api/admin/demo/sheets/{b.id}"
+                if DEMO_LOCAL
+                else f"https://docs.google.com/spreadsheets/d/{b.file_id}/edit"
+            )
             if b.file_id and b.initialized
             else None
         ),
@@ -433,7 +474,12 @@ def payout(bid: str, p: Payout, user: User = Depends(admin_user), db: Session = 
 
 
 @router.get("/finance")
-def finance(start: date | None = None, end: date | None = None, db: Session = Depends(get_db)):
+def finance(
+    start: date | None = None,
+    end: date | None = None,
+    db: Session = Depends(get_db),
+    supplier_id: int | None = None,
+):
     from datetime import timezone
 
     tz = ZoneInfo(os.getenv("BUSINESS_TZ", "Europe/Moscow"))
@@ -448,6 +494,8 @@ def finance(start: date | None = None, end: date | None = None, db: Session = De
             q = q.filter(col < boundary(end + timedelta(days=1)))
         return q
 
+    if start and end and start > end:
+        raise HTTPException(422, "Проверьте период")
     orders = period(db.query(Order).filter(Order.paid_at.isnot(None)), Order.paid_at).all()
     revenue = sum((o.total for o in orders), Decimal(0))
     totals = defaultdict(
@@ -461,10 +509,23 @@ def finance(start: date | None = None, end: date | None = None, db: Session = De
     )
     recognized = set()
     cost_by_order = defaultdict(Decimal)
-    for b in db.query(Batch):
+    batches = db.query(Batch)
+    if supplier_id is not None:
+        batches = batches.filter(Batch.supplier_id == supplier_id)
+    for b in batches:
         s = totals[b.supplier_id]
         rows = db.query(Assignment.cost).filter_by(batch_id=b.id).all()
         cost = batch_out(db, b)["cost"]
+        if supplier_id is not None and end:
+            # Until reassignment the old batch carried the full agreed cost.
+            later = (
+                db.query(AssignmentHistory)
+                .filter_by(batch_id=b.id)
+                .filter(AssignmentHistory.archived_at >= boundary(end + timedelta(days=1)))
+                .all()
+            )
+            cost += sum((h.cost - h.incurred for h in later), Decimal(0))
+            rows.extend(later)
         created_ok = not end or b.created_at < boundary(end + timedelta(days=1))
         if created_ok:
             s["balance"] += cost
@@ -479,6 +540,34 @@ def finance(start: date | None = None, end: date | None = None, db: Session = De
             if not start or b.payout_at >= boundary(start):
                 s["paid"] += b.payout_amount
     matched = sum((o.total for o in orders if o.id in recognized), Decimal(0))
+    if supplier_id is not None:
+        from collections import Counter
+
+        q = (
+            db.query(OrderItem.order_id, Assignment.item_id, Batch.created_at)
+            .join(Assignment, Assignment.item_id == OrderItem.id)
+            .join(Batch, Batch.id == Assignment.batch_id)
+            .filter(Batch.supplier_id == supplier_id)
+        )
+        cutoff = boundary(end + timedelta(days=1)) if end else None
+        positions = {(oid, iid) for oid, iid, created in q if not cutoff or created < cutoff}
+        if cutoff:
+            history = (
+                db.query(OrderItem.order_id, AssignmentHistory.item_id)
+                .join(AssignmentHistory, AssignmentHistory.item_id == OrderItem.id)
+                .join(Batch, Batch.id == AssignmentHistory.batch_id)
+                .filter(
+                    Batch.supplier_id == supplier_id,
+                    Batch.created_at < cutoff,
+                    AssignmentHistory.archived_at >= cutoff,
+                )
+            )
+            positions.update(history.all())
+        assigned = Counter(oid for oid, _ in positions)
+        orders = [o for o in orders if assigned[o.id] or o.id in recognized]
+        matched = revenue = sum(
+            (o.total * assigned[o.id] / o.links_count for o in orders if o.links_count), Decimal(0)
+        )
     profit = matched - sum(cost_by_order[o.id] for o in orders if o.id in recognized)
     return {
         "plan_cost": sum(s["plan"] for s in totals.values()),
@@ -496,7 +585,10 @@ def finance(start: date | None = None, end: date | None = None, db: Session = De
 def journal(offset: int = 0, db: Session = Depends(get_db)):
     return [
         {"at": e.created_at, "actor": e.actor, "action": e.action, "target": e.target, "detail": e.detail}
-        for e in db.query(Audit).order_by(Audit.created_at.desc(), Audit.id).offset(max(0, offset)).limit(100)
+        for e in db.query(Audit)
+        .order_by(Audit.created_at.desc(), Audit.id)
+        .offset(max(0, offset))
+        .limit(100)
     ]
 
 
@@ -506,7 +598,9 @@ class LegacyWallet(BaseModel):
 
 
 @router.put("/orders/{oid}/legacy-wallet")
-def legacy_wallet(oid: int, p: LegacyWallet, user: User = Depends(admin_user), db: Session = Depends(get_db)):
+def legacy_wallet(
+    oid: int, p: LegacyWallet, user: User = Depends(admin_user), db: Session = Depends(get_db)
+):
     from tron import USDT_CONTRACT
 
     order = db.get(Order, oid)
@@ -543,17 +637,13 @@ def alternatives(iid: int, domain: str = "", db: Session = Depends(get_db)):
         .filter_by(domain=domain.strip().lower() or item.client_domain or item.site.domain)
         .first()
     )
-    opts = (
-        offers(db).filter(Offer.site_id == site.id).order_by(Offer.price, Supplier.priority, Supplier.id)
-        if site
-        else []
-    )
+    opts = offers(db).filter(Offer.site_id == site.id).order_by(Offer.price, Supplier.id) if site else []
     batch = db.get(Batch, current.batch_id)
     return {
         "key": current.row_key,
         "options": [
             {"supplier_id": supplier, "site_id": sid, "price": price}
-            for sid, supplier, price, _ in opts
+            for sid, supplier, price in opts
             if (sid, supplier) != (item.site_id, batch.supplier_id)
         ],
     }

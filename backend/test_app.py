@@ -239,7 +239,9 @@ def fixture_order(c, h, n=3, anchor="test", acceptor="https://project.test/path"
 def pay(c, h, admin, o, tx, monkeypatch):
     monkeypatch.setattr(tron, "verify", lambda *args: "verified")
     data = {"tx_hash": tx}
-    assert c.post(f"/api/orders/{o['id']}/payment", headers=h, json=data).json()["status"] == "payment_review"
+    assert (
+        c.post(f"/api/orders/{o['id']}/payment", headers=h, json=data).json()["status"] == "payment_review"
+    )
     r = c.post(f"/api/admin/orders/{o['id']}/payment/confirm", headers=admin, json=data)
     assert r.is_success, r.text
 
@@ -485,7 +487,9 @@ def test_google_lifecycle_and_finance(monkeypatch):
             assert len(rows) == 4 and all(len(r) == 5 for _, r in rows)
             sheets.sync(db, bid)
             db.commit()
-            count = lambda: db.query(Audit).filter(Audit.action.in_(("sheet.structure", "sheet.row"))).count()
+            count = (
+                lambda: db.query(Audit).filter(Audit.action.in_(("sheet.structure", "sheet.row"))).count()
+            )
             before = count()
             rows.append(([], ["reserve.test", "", "", "", ""]))
             sheets.sync(db, bid)
@@ -657,7 +661,9 @@ def test_google_oauth_state_and_chunks(monkeypatch):
         p = parse_qs(urlparse(link).query)
         assert p["scope"] == [sheets.SCOPE] and p["access_type"] == ["offline"]
         fake = SimpleNamespace(
-            status_code=200, json=lambda: {"refresh_token": "fixture-refresh"}, raise_for_status=lambda: None
+            status_code=200,
+            json=lambda: {"refresh_token": "fixture-refresh"},
+            raise_for_status=lambda: None,
         )
         monkeypatch.setattr(sheets.httpx, "post", lambda *args, **kw: fake)
         cb = "/api/admin/google/callback"
@@ -745,6 +751,11 @@ def test_multi_supplier_progress_payout_and_reassignment(monkeypatch):
             path + "/allocate", headers=a, json={"algorithm": "A", "digest": plan["digest"]}
         ).json()
         assert len(parts) == 3
+        for b in parts:
+            finance = c.get("/api/admin/finance?supplier_id=" + str(b["supplier_id"]), headers=a).json()
+            assert Decimal(str(finance["revenue"])) == Decimal(str(o["total"])) / 3
+            assert Decimal(str(finance["cost"])) == Decimal("3.45")
+            assert set(finance["suppliers"]) == {str(b["supplier_id"])}
         first = parts[0]
         with main.SessionLocal.begin() as db:
             for n, b in enumerate(parts):
@@ -921,7 +932,9 @@ def test_login_ttl_username_and_cancellation(monkeypatch):
         assert not tg.bind_challenge(token, {"id": 1234})
         assert c.post("/api/auth/challenge/poll").status_code == 410
         token = start()
-        assert c.post("/api/auth/challenge/cancel").is_success and not tg.bind_challenge(token, {"id": 1234})
+        assert c.post("/api/auth/challenge/cancel").is_success and not tg.bind_challenge(
+            token, {"id": 1234}
+        )
         ids = []
         for name in ("first", "second"):
             token = start()
@@ -956,7 +969,7 @@ def test_global_auto_matching_and_eligibility():
             db.add(Offer(supplier_id=sup.id, site_id=site.id, price=[1, 2, 100][i]))
         db.flush()
         groups = [
-            main.Group(acceptor="target.test", anchor="w", filters={"category": "matching"}),
+            main.Group(acceptor="target.test", anchor="w", filters={"q": "matching-"}),
             main.Group(acceptor="target.test", anchor="x", filters={"country": "fixture-only"}),
         ]
         for whole in (True, False):
@@ -1060,9 +1073,9 @@ def test_approved_google_replacement_does_not_create_catalog_entry(monkeypatch):
         pay(c, u, a, o, "df" * 31 + "ef", monkeypatch)
         path = f"/api/admin/orders/{oid}"
         req = c.get(path + "/plans", headers=a).json()["plans"]["A"]
-        bid = c.post(path + "/allocate", headers=a, json={"algorithm": "A", "digest": req["digest"]}).json()[
-            0
-        ]["id"]
+        bid = c.post(
+            path + "/allocate", headers=a, json={"algorithm": "A", "digest": req["digest"]}
+        ).json()[0]["id"]
         iid = o["items"][0]["id"]
         with main.SessionLocal.begin() as db:
             row = db.get(Assignment, iid)
@@ -1086,3 +1099,297 @@ def test_approved_google_replacement_does_not_create_catalog_entry(monkeypatch):
             and out["items"][0]["original_domain"] == o["items"][0]["domain"]
             and out["status"] == "done"
         )
+
+
+def test_manual_quantities_checkout_allocation_and_repeat(monkeypatch):
+    from collections import Counter
+    from db import Assignment, OrderItem
+
+    with TestClient(main.app) as c:
+        u = auth(c, "quantities@test.io", "manual1234", True)
+        a = auth(c, "admin@test.io", "adminpass1")
+        mutate(c, u, "mode", mode="groups")
+        site_ids = [s["id"] for s in c.get("/api/sites", headers=u).json()["items"][:2]]
+        mutate(c, u, "group", values={"acceptor": "target.example", "anchor": "Анкор"})
+        for sid, qty in zip(site_ids, (30, 20)):
+            last = mutate(c, u, "selection", ids=[sid], quantity=qty)
+        assert (last["unique"], last["count"], sum(last["days"].values())) == (2, 50, 50)
+        for qty in (-1, 1.5, True, "2", 500001):
+            assert (
+                c.patch(
+                    "/api/cart",
+                    headers=u,
+                    json={
+                        "op": "selection",
+                        "ids": site_ids[:1],
+                        "quantity": qty,
+                        "version": last["version"],
+                    },
+                ).status_code
+                == 422
+            )
+        mutate(c, u, "selection", ids=site_ids)
+        mutate(c, u, "append")
+        copied = mutate(c, u, "copy", source=0, index=1)
+        assert copied["count"] == 100 and copied["unique"] == 2
+        cart = mutate(c, u, "remove", index=1)
+        order = c.post("/api/orders", headers=u, json={"version": cart["version"]}).json()
+        assert Decimal(order["total"]) == 750
+        oid = order["id"]
+        assert c.post("/api/orders", headers=u, json={"version": cart["version"]}).json()["id"] == oid
+        monkeypatch.setattr(tron, "verify", lambda *args: "verified")
+        tx = {"tx_hash": "d3" * 32}
+        assert c.post(f"/api/orders/{oid}/payment", json=tx, headers=u).status_code == 200
+        assert any(o["id"] == oid for o in c.get("/api/admin/review-queue", headers=a).json())
+        assert c.post(f"/api/admin/orders/{oid}/payment/confirm", json=tx, headers=a).status_code == 200
+        plans = c.get(f"/api/admin/orders/{oid}/plans", headers=a).json()
+        for plan in plans["plans"].values():
+            assert len(plan["positions"]) == 50
+        assert c.post(
+            f"/api/admin/orders/{oid}/allocate",
+            headers=a,
+            json={"algorithm": "B", "digest": plans["plans"]["B"]["digest"]},
+        ).is_success
+        with main.SessionLocal() as db:
+            items = db.query(OrderItem).filter_by(order_id=oid).all()
+            assert Counter(i.site_id for i in items) == dict(zip(site_ids, (30, 20)))
+            rows = db.query(Assignment).filter(Assignment.item_id.in_([i.id for i in items])).all()
+            assert len({r.row_key for r in rows}) == 50
+            assert all(i.scheduled_date for i in items)
+        version = c.get("/api/cart", headers=u).json()["version"]
+        assert c.post(
+            f"/api/orders/{oid}/repeat",
+            headers=u,
+            json={"mode": "copy", "version": version, "replace": True},
+        ).is_success
+        assert c.get("/api/cart", headers=u).json()["count"] == 50
+
+
+def test_catalog_assignment_removal_and_legacy_cart():
+    from selections import assignments
+    from shopping import group, apply_change, Change
+
+    with main.SessionLocal() as db:
+        data = {"mode": "sites", "groups": [group(), group(), group()], "siteIds": [10, 20, 30, 40]}
+        assert list(assignments(data)) == [(0, 10, 1), (1, 20, 1), (2, 30, 1), (0, 40, 1)]
+        data["quantities"] = {"10": 7, "20": 2, "30": 8}
+        prior = list(assignments(data))
+        data = apply_change(db, data, Change(op="drop", ids=[10], index=0, version=0))
+        assert list(assignments(data)) == [row for row in prior if row[:2] != (0, 10)]
+        data = apply_change(db, data, Change(op="drop", ids=[20], index=1, version=0))
+        assert list(assignments(data)) == [row for row in prior if row[:2] not in {(0, 10), (1, 20)}]
+
+
+def test_catalog_pricelist_atomicity_status_finance_and_privacy():
+    from db import Supplier
+
+    with TestClient(main.app) as c:
+        a = auth(c, "admin@test.io", "adminpass1")
+        u = auth(c, "catalog-fix@test.io", "catalog123", True)
+
+        def post(path, data):
+            return c.post("/api/admin/" + path, headers=a, json=data)
+
+        def sites():
+            return c.get("/api/sites?q=fix-offer", headers=u).json()["items"]
+
+        assert post(
+            "sites/import", {"text": "website;DR;GEO\nHTTPS://www.fix-offer.example/a;39;FR"}
+        ).is_success
+        assert sites() == []
+        key = "price-import-atomic-001"
+        body = {"name": "Проверка импорта", "request_key": key, "offers": {"text": "missing.example;3"}}
+        assert post("suppliers", body).status_code == 422
+        with main.SessionLocal() as db:
+            assert not db.query(Supplier).filter_by(name=body["name"]).first()
+        body["offers"] = {"text": "website;price\nfix-offer.example;3.75"}
+        s = post("suppliers", body).json()
+        assert post("suppliers", body).json()["id"] == s["id"]
+        row = sites()[0]
+        assert (
+            row["dr"] == 39
+            and row["country"] == "FR"
+            and set(row) == {"id", "domain", "dr", "country", "selected", "quantity"}
+        )
+        assert c.get("/api/sites?q=fix-offer&country=US,FR&category=hidden", headers=u).json()["total"] == 1
+        cat = c.get("/api/admin/catalog?search=fix-offer", headers=a).json()
+        assert cat["items"][0]["supplier_count"] == 1 and cat["items"][0]["available"]
+        assert post("sites/import", {"text": "spare-price.example;40;DE"}).is_success
+        assert post(
+            f"suppliers/{s['id']}/offers",
+            {"text": "spare-price.example;6", "apply": True, "remove_missing": True},
+        ).is_success
+        assert not sites()
+        assert post(
+            f"suppliers/{s['id']}/offers", {"text": "fix-offer.example;3.75", "apply": True}
+        ).is_success
+        assert len(sites()) == 1
+        assert (
+            post("catalog/deactivate", {"search": "fix-offer", "all": True, "ids": []}).json()["removed"]
+            == 1
+        )
+        assert not sites()
+        for path in ("review-queue", "order-list", "finance?supplier_id=1", "catalog"):
+            assert c.get("/api/admin/" + path, headers=u).status_code in (401, 403)
+        assert c.get("/api/admin/finance?supplier_id=" + str(s["id"]), headers=a).json()["revenue"] == 0
+
+
+def test_telegram_update_dedup_and_safe_errors(monkeypatch):
+    import httpx, logging, socket, ssl
+
+    sent = []
+    monkeypatch.setenv("SUPPORT_CONTACT", "@vargaann")
+    monkeypatch.setattr(tg, "send", lambda uid, text, **kw: sent.append(text))
+
+    def update(n, text):
+        return {
+            "update_id": n,
+            "message": {"chat": {"type": "private", "id": 123}, "from": {"id": 123}, "text": text},
+        }
+
+    with TestClient(main.app):
+        msg = update(76541, "/start")
+        tg.process_update(msg)
+        tg.process_update(msg)
+        assert len(sent) == 1
+        tg.process_update(update(76542, "/start malformed"))
+        assert len(sent) == 2 and "вход" in sent[-1] and "/price" not in sent[-1]
+        for i, cmd in enumerate(("/start support", "/support")):
+            tg.process_update(update(76543 + i, cmd))
+            assert "https://t.me/vargaann" in sent[-1]
+        monkeypatch.setattr(tg, "handle", lambda _: 1 / 0)
+        tg.process_update(update(76546, "/start"))
+        for code in (401, 409, 429):
+            fake = httpx.Response(
+                code,
+                json={
+                    "error_code": code,
+                    "parameters": {"retry_after": 33},
+                    "description": "secret-payload",
+                },
+            )
+            monkeypatch.setattr(httpx, "post", lambda *a, **k: fake)
+            with pytest.raises(tg.TelegramError) as err:
+                tg.call("getUpdates", {})
+            assert tg.diagnosis(err.value)[1:] == (code, 33)
+            assert "secret-payload" not in str(err.value)
+        assert tg.diagnosis(httpx.ConnectTimeout("redacted"))[0] == "timeout"
+        assert tg.diagnosis(socket.gaierror())[0] == "dns"
+        assert tg.diagnosis(ssl.SSLError())[0] == "tls"
+        monkeypatch.setenv("SUPPORT_CONTACT", "https://t.me.evil.example/test")
+        assert tg.support_url() is None
+
+
+def test_cart_selection_paging_xlsx_and_visible_filters():
+    from io import BytesIO
+    from openpyxl import Workbook, load_workbook
+    import base64
+
+    with TestClient(main.app) as c:
+        u = auth(c, "pages@test.io", "catalog123", True)
+        mutate(c, u, "mode", mode="sites")
+        sites = c.get("/api/sites?limit=100", headers=u).json()["items"]
+        for site in sites[:10]:
+            mutate(c, u, "selection", ids=[site["id"]], quantity=10)
+        before = mutate(c, u, "selection", selected=True)
+        assert before["count"] == before["unique"] + 90 and before["unique"] > 50
+        first = c.get("/api/cart/selected", headers=u).json()
+        more = c.get("/api/cart/selected?page=2", headers=u).json()
+        assert len(first["items"]) == 50 and len(more["items"]) == before["unique"] - 50
+        assert sum(r["quantity"] for r in first["items"] + more["items"]) == before["count"]
+        mutate(c, u, "mode", mode="auto")
+        template = c.get("/api/cart/template?mode=auto", headers=u)
+        assert list(next(load_workbook(BytesIO(template.content)).active.values)) == [
+            "anchor",
+            "URL",
+            "Count",
+        ]
+
+        def upload(rows):
+            wb = Workbook()
+            for row in rows:
+                wb.active.append(row)
+            buf = BytesIO()
+            wb.save(buf)
+            version = c.get("/api/cart", headers=u).json()["version"]
+            return c.patch(
+                "/api/cart",
+                headers=u,
+                json={
+                    "op": "import_file",
+                    "version": version,
+                    "xlsx": base64.b64encode(buf.getvalue()).decode(),
+                },
+            )
+
+        bad = upload([["anchor", "URL", "Count"], ["one", "one.example", 2], ["=1+1", "two.example", 3]])
+        assert bad.status_code == 422 and "Строка 3" in bad.text
+        assert not c.get("/api/cart", headers=u).json()["groups"][0]["anchor"]
+        good = upload([["anchor", "URL", "Count"], ["one", "one.example"], ["two", "two.example", 5]])
+        assert [g["count"] for g in good.json()["groups"]] == [0, 5]
+        assert c.post("/api/orders", headers=u, json={"version": good.json()["version"]}).status_code == 422
+
+
+def test_polling_distinct_login_responses(monkeypatch):
+    arg = "x" * 32
+    replies = []
+    monkeypatch.setattr(tg, "send", lambda uid, text, **kw: replies.append(text))
+    monkeypatch.setattr(tg, "call", lambda *a: True)
+    monkeypatch.setattr(tg, "bind_challenge", lambda token, sender, confirm=False: token == arg)
+    sender = {"id": 941}
+    msg = {"chat": {"type": "private", "id": 941}, "from": sender}
+    for cmd in ("/start", "/start " + arg, "/start " + "z" * 32):
+        tg.handle({"message": {**msg, "text": cmd}})
+    tg.handle({"callback_query": {"id": "offline", "message": msg, "from": sender, "data": "login:" + arg}})
+    assert (
+        len(replies) == 4
+        and "/site" in replies[0]
+        and "Подтвердите" in replies[1]
+        and "ещё раз" in replies[2]
+        and "вернуться" in replies[3]
+    )
+
+
+def test_poller_singleton_restart_and_failed_update(monkeypatch, caplog):
+    import threading
+    from db import Job
+
+    with TestClient(main.app):
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "offline-poller-fixture")
+        waiting = threading.Event()
+        release = threading.Event()
+        offsets = []
+        actions = []
+
+        def fetch(method, payload, timeout):
+            offsets.append(payload["offset"])
+            if len(offsets) == 1:
+                waiting.set()
+                assert release.wait(5)
+                return [{"update_id": 34501}, {"update_id": 34502}, {"update_id": 34503}]
+            tg.stopping.set()
+            return []
+
+        def handle(update):
+            actions.append(update["update_id"])
+            if update["update_id"] == 34502:
+                raise ValueError("private message")
+
+        monkeypatch.setattr(tg, "call", fetch)
+        monkeypatch.setattr(tg, "handle", handle)
+        thread = threading.Thread(target=tg.run_bot)
+        thread.start()
+        try:
+            assert waiting.wait(5)
+            tg.run_bot()
+        finally:
+            release.set()
+            thread.join(6)
+        assert not thread.is_alive() and actions == [34501, 34502, 34503]
+        tg.stopping.clear()
+        tg.run_bot()
+        assert offsets == [0, 34504, 34504]
+        tg.process_update({"update_id": 34503})
+        assert len(actions) == 3
+        assert "local_poller_exists" in caplog.text and "private message" not in caplog.text
+        assert "offline-poller-fixture" not in caplog.text

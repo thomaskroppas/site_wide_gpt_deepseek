@@ -1,27 +1,51 @@
-import { Link } from 'react-router-dom'
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useApp } from '../App'
 import { Mode } from './Sites'
+import { api, linkPrice } from '../api'
 import GroupFields from '../components/GroupFields'
-import SitePicker from '../components/SitePicker'
+import SitePicker, { Filters } from '../components/SitePicker'
 import ImportGroups from '../components/ImportGroups'
+import { Modal, Select } from '../components/Controls'
 
+export function ReviewButton() {
+  const { cart, config, busy } = useApp(),
+    nav = useNavigate()
+  return (
+    <div className="sticky-bar">
+      <span>
+        {cart.mode !== 'auto' && 'Доноров ' + cart.unique + ' · '}Ссылок {cart.count} · $
+        {cart.count * linkPrice(config, cart.mode)}
+      </span>
+      <button
+        className="btn primary"
+        disabled={busy || !cart.ready || !cart.count}
+        onClick={() => nav('/cart')}
+      >
+        В корзину
+      </button>
+    </div>
+  )
+}
 export function Groups({ pick = false }) {
-  const { cart, change, busy } = useApp()
-  const [open, setOpen] = useState(null)
+  const { cart, change, busy, config } = useApp(),
+    [open, setOpen] = useState(null),
+    [countries, setCountries] = useState([])
+  useEffect(() => {
+    if (cart.mode === 'auto')
+      api('/sites?limit=1')
+        .then((d) => setCountries(d.countries))
+        .catch(() => {})
+  }, [cart.mode])
   return (
     <>
       <ImportGroups />
       {cart.groups.map((g, i) => (
-        <div className="card group" key={i}>
+        <section className="card stack" key={i}>
           <div className="group-head">
             <h3>Список {i + 1}</h3>
             {cart.groups.length > 1 && (
-              <button
-                className="btn ghost sm"
-                disabled={busy}
-                onClick={() => change({ op: 'remove', index: i })}
-              >
+              <button className="btn sm" onClick={() => change({ op: 'remove', index: i })}>
                 Удалить
               </button>
             )}
@@ -31,61 +55,64 @@ export function Groups({ pick = false }) {
             auto={cart.mode === 'auto'}
             edit={(values) => change({ op: 'group', index: i, values })}
           />
+          {cart.mode === 'sites' && (
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={g.exclude}
+                onChange={(e) => change({ op: 'group', index: i, values: { exclude: e.target.checked } })}
+              />
+              Исключить ранее купленные доноры
+            </label>
+          )}
           {cart.mode === 'auto' && (
-            <details>
-              <summary>Фильтры доноров</summary>
-              <div className="filters">
-                {Object.entries({
-                  country: 'Страна',
-                  language: 'Язык',
-                  category: 'Тематика',
-                  drMin: 'DR от',
-                  trafficMin: 'Трафик от',
-                }).map(([k, label]) => (
-                  <label key={k}>
-                    {label}
-                    <input
-                      defaultValue={g.filters[k] || ''}
-                      key={g.filters[k] || ''}
-                      onBlur={(e) =>
-                        change({
-                          op: 'group',
-                          index: i,
-                          values: { filters: { ...g.filters, [k]: e.target.value } },
-                        })
-                      }
-                    />
-                  </label>
-                ))}
-              </div>
-            </details>
+            <Filters
+              filters={g.filters}
+              countries={countries}
+              update={(filters) => change({ op: 'group', index: i, values: { filters } })}
+            />
           )}
           {pick && (
-            <>
-              <div className="row">
-                <span>Доноров {g.selected}</span>
-                <button className="btn sm" onClick={() => setOpen(open === i ? null : i)}>
-                  {open === i ? 'Готово' : 'Выбрать сайты'}
-                </button>
-                {i > 0 && (
-                  <select
-                    aria-label="Скопировать доноров"
-                    value=""
-                    onChange={(e) => change({ op: 'copy', index: i, source: Number(e.target.value) })}
-                  >
-                    <option value="">Скопировать доноров из списка</option>
-                    {cart.groups.slice(0, i).map((_, j) => (
-                      <option key={j} value={j}>
-                        {j + 1}
-                      </option>
-                    ))}
-                  </select>
-                )}
-              </div>
-              {open === i && <SitePicker index={i} />}
-            </>
+            <div className="row">
+              <button className="btn primary" onClick={() => setOpen(i)}>
+                Выбрать сайты
+              </button>
+              <span>
+                Доноров {g.selected} · Ссылок {g.placements}
+              </span>
+              {i > 0 && (
+                <Select
+                  aria-label="Скопировать доноров"
+                  value=""
+                  onChange={(e) => {
+                    if (e.target.value !== '') change({ op: 'copy', index: i, source: +e.target.value })
+                  }}
+                >
+                  <option value="">Скопировать из списка</option>
+                  {cart.groups.slice(0, i).map((_, j) => (
+                    <option key={j} value={j}>
+                      {j + 1}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </div>
           )}
-        </div>
+          {open === i && (
+            <Modal label="Выбрать сайты" onClose={() => setOpen(null)}>
+              <h2>Выбрать сайты</h2>
+              <SitePicker index={i} />
+              <div className="row">
+                <span>
+                  Доноров {g.selected} · Ссылок {g.placements} · ${g.placements * config.price_per_link}
+                </span>
+                <button className="btn primary" disabled={busy} onClick={() => setOpen(null)}>
+                  Подтвердить выбор
+                </button>
+              </div>
+            </Modal>
+          )}
+        </section>
       ))}
       <button className="btn ghost wide" disabled={busy} onClick={() => change({ op: 'append' })}>
         + Добавить акцептор
@@ -93,19 +120,15 @@ export function Groups({ pick = false }) {
     </>
   )
 }
-export default function Plan() {
+export default function Plan({ auto = false }) {
   return (
     <>
       <div className="page-head">
-        <h1>Сквозные ссылки</h1>
+        <h1>{auto ? 'Автоматический подбор' : 'Сквозные ссылки'}</h1>
       </div>
-      <Mode mode="groups" label="Создать список размещений">
-        <Groups pick />
-        <div className="sticky-bar">
-          <Link className="btn primary" to="/cart">
-            В корзину
-          </Link>
-        </div>
+      <Mode mode={auto ? 'auto' : 'groups'} label="Создать список размещений">
+        <Groups pick={!auto} />
+        <ReviewButton />
       </Mode>
     </>
   )

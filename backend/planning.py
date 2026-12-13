@@ -60,10 +60,12 @@ def exclude_ids(db, uid, acceptor, ignore_order=None):
 
 def offers(db):
     return (
-        db.query(Offer.site_id, Offer.supplier_id, Offer.price, Supplier.priority)
+        db.query(Offer.site_id, Offer.supplier_id, Offer.price)
         .join(Supplier)
         .join(Site, Offer.site_id == Site.id)
-        .filter(Offer.active.is_(True), Supplier.active.is_(True), Site.is_active.is_(True))
+        .filter(
+            Offer.price >= 0, Offer.active.is_(True), Supplier.active.is_(True), Site.is_active.is_(True)
+        )
     )
 
 
@@ -73,13 +75,17 @@ def validate_filters(filters):
         raise ValueError("Неизвестный фильтр")
     result = {}
     for k, v in filters.items():
-        if not isinstance(v, (str, int)) or len(str(v)) > 255:
+        if k in {"language", "category", "trafficMin"}:
+            continue
+        if not isinstance(v, (str, int)) or len(str(v)) > (4096 if k == "country" else 255):
             raise ValueError("Проверьте значение фильтра")
-        if k in {"drMin", "drMax", "trafficMin"} and v != "":
+        if k in {"drMin", "drMax"} and v != "":
             v = int(v)
-            if not 0 <= v <= 2**31 - 1:
+            if not 0 <= v <= 100:
                 raise ValueError("Проверьте числовой фильтр")
         result[k] = str(v)
+    if result.get("drMin") and result.get("drMax") and int(result["drMin"]) > int(result["drMax"]):
+        raise ValueError("Нижняя граница DR выше верхней")
     return result
 
 
@@ -91,18 +97,18 @@ def catalog(db, f):
     except ValueError as e:
         raise HTTPException(422, str(e))
     available = (
-        db.query(Offer.site_id).join(Supplier).filter(Offer.active.is_(True), Supplier.active.is_(True))
+        db.query(Offer.site_id)
+        .join(Supplier)
+        .filter(Offer.price >= 0, Offer.active.is_(True), Supplier.active.is_(True))
     )
     q = db.query(Site).filter(Site.is_active.is_(True), Site.id.in_(available))
     if f.get("q"):
         q = q.filter(Site.domain.contains(f["q"].strip().lower(), autoescape=True))
-    for k in ("country", "language", "category"):
-        if f.get(k):
-            q = q.filter(getattr(Site, k) == f[k])
+    if f.get("country"):
+        q = q.filter(Site.country.in_(f["country"].split(",")))
     for key, col, lower in (
         ("drMin", Site.dr, True),
         ("drMax", Site.dr, False),
-        ("trafficMin", Site.traffic, True),
     ):
         if f.get(key) not in (None, ""):
             try:
@@ -235,8 +241,8 @@ def schedule(group, n):
 def allocations(db, items):
     """Compress identical offer sets by donor. Only ten quota edges per participating supplier."""
     options = defaultdict(list)
-    for sid, supplier, price, priority in offers(db):
-        options[sid].append((price, priority, supplier))
+    for sid, supplier, price in offers(db):
+        options[sid].append((price, supplier))
     positions = defaultdict(list)
     plan_a, missing = {}, []
     for item in items:
@@ -248,7 +254,7 @@ def allocations(db, items):
         if not options[sid]:
             missing.extend(ids)
             continue
-        price, _, supplier = min(options[sid])
+        price, supplier = min(options[sid])
         plan_a.update((i, (supplier, price)) for i in ids)
     active = sorted({s for s, _ in plan_a.values()})
     baseline_counts = Counter(s for s, _ in plan_a.values())
@@ -258,7 +264,7 @@ def allocations(db, items):
     # on the offer matrix, not on how many domains have each row of that matrix.
     compressed = defaultdict(list)
     for sid, ids in positions.items():
-        signature = tuple(sorted((p, priority, s) for p, priority, s in options[sid] if s in active))
+        signature = tuple(sorted((p, s) for p, s in options[sid] if s in active))
         if signature:
             compressed[signature].extend(ids)
     positions = {idx: ids for idx, ids in enumerate(compressed.values())}
@@ -266,7 +272,7 @@ def allocations(db, items):
     n = len(plan_a)
     graph = nx.DiGraph()
     graph.add_node("sink", demand=n - len(active))
-    max_cost = max(int(p * 10000) for sid in positions for p, _, s in options[sid] if s in active)
+    max_cost = max(int(p * 10000) for sid in positions for p, s in options[sid] if s in active)
     tie_scale = n * len(active) + 1
     square_reward = (n * max_cost + 1) * tie_scale
     coverage_reward = (100 * len(active) + 1) * square_reward
@@ -282,7 +288,7 @@ def allocations(db, items):
         if not options[sid]:
             continue
         graph.add_node(sid, demand=-len(ids))
-        for p, _, s in options[sid]:
+        for p, s in options[sid]:
             if s in active:
                 graph.add_edge(
                     sid,
@@ -294,7 +300,7 @@ def allocations(db, items):
     plan_b = {}
     for sid, ids in positions.items():
         remaining = iter(ids)
-        for price, _, s in sorted(options[sid]):
+        for price, s in sorted(options[sid]):
             for _ in range(flow[sid].get(("supplier", s), 0)):
                 plan_b[next(remaining)] = (s, price)
     return plan_a, plan_b, missing

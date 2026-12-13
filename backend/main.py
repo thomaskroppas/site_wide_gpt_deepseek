@@ -18,7 +18,7 @@ import secrets
 import authentication as auth
 from authentication import current_user, admin_user, user_out
 from migrate import migrate
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Query, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.responses import JSONResponse
 from typing import Annotated
@@ -62,6 +62,7 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 SECRET_KEY = os.getenv("SECRET_KEY", "")
 if len(SECRET_KEY) < 16 or "change-me" in SECRET_KEY:
     raise RuntimeError("Задайте SECRET_KEY в .env (случайная строка от 16 символов)")
+DEMO_LOCAL = False
 PRICE = Decimal(os.getenv("PRICE_PER_LINK", "15"))  # выбор сайтов вручную
 PRICE_AUTO = Decimal(os.getenv("PRICE_AUTO", "10"))  # авто-подбор доноров
 MIN_LINKS = int(os.getenv("MIN_ORDER_LINKS", "1"))
@@ -138,6 +139,7 @@ class Group(BaseModel):
     date_to: date | None = None
     exclude: bool = False
     filters: dict = {}
+    quantities: dict[str, Annotated[int, Field(strict=True, ge=1, le=MAX_ITEMS)]] = {}
     site_ids: list[SiteId] = Field([], max_length=20_000)
     count: int = Field(1, ge=1, le=100_000)  # только для авто-подбора
 
@@ -165,33 +167,44 @@ class Group(BaseModel):
 class OrderIn(BaseModel):
     mode: str = Field(pattern="^(sites|groups|auto)$")
     groups: list[Group] = Field(min_length=1, max_length=200)
+    quantities: dict[str, Annotated[int, Field(strict=True, ge=1, le=MAX_ITEMS)]] = {}
     site_ids: list[SiteId] = Field([], max_length=20_000)
 
     @model_validator(mode="after")
     def cap(self):  # до build_items: авто-подбор 200 × 100k иначе успел бы набрать 20 млн позиций
         n = (
-            len(self.site_ids)
+            sum(self.quantities.get(str(sid), 1) for sid in self.site_ids)
             if self.mode == "sites"
-            else sum(g.count if self.mode == "auto" else len(g.site_ids) for g in self.groups)
+            else sum(
+                g.count if self.mode == "auto" else sum(g.quantities.get(str(sid), 1) for sid in g.site_ids)
+                for g in self.groups
+            )
         )
         if n > MAX_ITEMS:
             raise ValueError(f"Не больше {MAX_ITEMS} ссылок в одном заказе")
         return self
 
 
-def build_items(data: OrderIn, db: Session, uid: int, seed: int) -> list[tuple[int, Group, int]]:
+def build_items(
+    data: OrderIn, db: Session, uid: int, seed: int, distribution=None
+) -> list[tuple[int, Group, int]]:
     """(номер группы, группа, site_id). В режиме sites доноры распределяются по акцепторам по кругу,
     в режиме auto для каждого акцептора берётся count случайных разных активных сайтов."""
     if data.mode == "auto":
         return planning.auto_sites(db, data.groups, uid, PRICE_AUTO, seed)
-    if data.mode == "sites":
-        ids = list(dict.fromkeys(data.site_ids))
-        if len(data.groups) > len(ids):
-            raise HTTPException(400, "Акцепторов больше, чем выбранных сайтов — часть останется без ссылок")
-        return [(i % len(data.groups), data.groups[i % len(data.groups)], sid) for i, sid in enumerate(ids)]
-    if any(not g.site_ids for g in data.groups):
-        raise HTTPException(400, "Выберите хотя бы одного донора для каждой группы")
-    return [(n, g, sid) for n, g in enumerate(data.groups) for sid in dict.fromkeys(g.site_ids)]
+    from selections import placements
+
+    content = {
+        "mode": data.mode,
+        "siteIds": data.site_ids,
+        "quantities": data.quantities,
+        "distribution": distribution or {},
+        "groups": [{"siteIds": g.site_ids, "quantities": g.quantities} for g in data.groups],
+    }
+    result = [(i, data.groups[i], sid) for i, sid in placements(content)]
+    if len({i for i, _, _ in result}) < len(data.groups):
+        raise HTTPException(400, "Выберите хотя бы одно размещение для каждой группы")
+    return result
 
 
 def order_out(o: Order, full=True) -> dict:
@@ -253,10 +266,23 @@ def order_out(o: Order, full=True) -> dict:
 
 
 def admin_order_out(o: Order, full=True) -> dict:
-    contact = o.user.email or (
-        f"@{o.user.telegram_username}" if o.user.telegram_username else f"tg:{o.user.telegram_id}"
+    username = o.user.telegram_username or ""
+    valid = re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{3,31}", username)
+    contact = (
+        "@" + username
+        if valid
+        else (
+            f"{o.user.display_name or 'Telegram'} · {o.user.telegram_id}"
+            if o.user.telegram_id
+            else f"Клиент #{o.user_id}"
+        )
     )
-    data = {**order_out(o, full), "user": contact, "admin_note": o.admin_note}
+    data = {
+        **order_out(o, full),
+        "user": contact,
+        "user_url": "https://t.me/" + username if valid else None,
+        "admin_note": o.admin_note,
+    }
     if full:
         db = object_session(o)
         from db import Assignment
@@ -270,7 +296,13 @@ def admin_order_out(o: Order, full=True) -> dict:
             if a:
                 item.update(assigned=True, cost=a.cost, disputed=a.disputed, observed=a.observed)
         data["submissions"] = [
-            {"hash": c.tx_hash, "result": c.result, "active": c.active, "conflict": has_conflict(db, c)}
+            {
+                "hash": c.tx_hash,
+                "result": c.result,
+                "active": c.active,
+                "credited": bool(db.get(IncomingReceipt, c.tx_hash)),
+                "conflict": has_conflict(db, c),
+            }
             for c in db.query(Submission).filter_by(order_id=o.id)
         ]
     return data
@@ -349,16 +381,20 @@ async def lifespan(_):
     bootstrap()
     if not WALLET:
         log.warning("USDT_TRC20_WALLET не задан — заказы нельзя будет оплатить")
+    tg.stopping.clear()
     tg.start_bot_thread()
     task = asyncio.create_task(worker.run())
     try:
         yield
     finally:
+        tg.stopping.set()
         task.cancel()
         try:
             await task
         except asyncio.CancelledError:
             pass
+        if tg._worker:
+            await asyncio.to_thread(tg._worker.join, 8)
 
 
 app = FastAPI(title="Sitewide", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -398,6 +434,8 @@ def config(request: Request, response: Response):
         "price_auto": float(PRICE_AUTO),
         "min_links": MIN_LINKS,
         "min_total": float(MIN_TOTAL),
+        "demo": DEMO_LOCAL,
+        "support_url": tg.support_url(),
         "telegram_bot": os.getenv("TELEGRAM_BOT_NAME", ""),
         "csrf": auth.browser_token(request, response),
         "telegram_ready": bool(tg.token() and os.getenv("TELEGRAM_BOT_NAME")),
@@ -424,7 +462,9 @@ def register(c: Creds, request: Request, response: Response, db: Session = Depen
 @app.post("/api/auth/login")
 def login(c: Creds, request: Request, response: Response, db: Session = Depends(get_db)):
     dev_admin = (
-        auth.LOCAL and os.getenv("DEV_ADMIN_LOGIN") == "1" and c.email == os.getenv("ADMIN_EMAIL", "").lower()
+        auth.LOCAL
+        and os.getenv("DEV_ADMIN_LOGIN") == "1"
+        and c.email == os.getenv("ADMIN_EMAIL", "").lower()
     )
     if not auth.LOCAL or (not dev_admin and os.getenv("ENABLE_EMAIL_LOGIN") != "1"):
         raise HTTPException(404)
@@ -582,11 +622,13 @@ def checkout(p: Checkout, user: User = Depends(current_user), db: Session = Depe
             order = OrderIn(
                 mode=data["mode"],
                 site_ids=data["siteIds"],
+                quantities=data.get("quantities", {}),
                 groups=[
                     Group(
                         **{k: g[k] for k in ("acceptor", "anchor", "exclude", "filters")},
-                        count=g["count"],
+                        count=g["count"] if data["mode"] == "auto" else 1,
                         site_ids=g["siteIds"],
+                        quantities=g.get("quantities", {}),
                         date_from=g["date_from"] if g["useDates"] else None,
                         date_to=(g["date_to"] or g["date_from"]) if g["useDates"] else None,
                     )
@@ -603,12 +645,12 @@ def checkout(p: Checkout, user: User = Depends(current_user), db: Session = Depe
         if not changed:
             db.rollback()
             shopping.conflict(db.get(Cart, user.id))
-        return create_order(order, user, db, p.version, data["groups"])
+        return create_order(order, user, db, p.version, data["groups"], data.get("distribution"))
 
 
-def create_order(data, user, db, version, groups):
+def create_order(data, user, db, version, groups, distribution=None):
     seed = secrets.randbits(48)
-    items = build_items(data, db, user.id, seed)
+    items = build_items(data, db, user.id, seed, distribution)
     excluded = {
         i: planning.exclude_ids(db, user.id, g.acceptor) for i, g in enumerate(data.groups) if g.exclude
     }
@@ -775,7 +817,11 @@ def submit_payment(
 
 @app.post("/api/admin/orders/{oid}/payment/{action}")
 def review_payment(
-    oid: int, action: str, data: PaymentHash, user: User = Depends(admin_user), db: Session = Depends(get_db)
+    oid: int,
+    action: str,
+    data: PaymentHash,
+    user: User = Depends(admin_user),
+    db: Session = Depends(get_db),
 ):
     with PAYMENT_LOCK:
         order = require_admin_order(oid, db)
@@ -827,7 +873,11 @@ def set_payment_dates(db, order):
         .first()
     ):
         admin_notice(db, f"В заказе #{order.id} есть позиции без действующего предложения.")
-    if db.query(OrderItem.id).filter(OrderItem.order_id == order.id, OrderItem.scheduled_date < day).first():
+    if (
+        db.query(OrderItem.id)
+        .filter(OrderItem.order_id == order.id, OrderItem.scheduled_date < day)
+        .first()
+    ):
         admin_notice(db, f"Проверьте прошедшие даты размещений заказа #{order.id}.")
     db.query(OrderItem).filter_by(order_id=order.id, date_from=None, scheduled_date=None).update(
         {"scheduled_date": day + timedelta(days=1)}
@@ -854,7 +904,53 @@ def admin_orders(status: str = "", _: User = Depends(admin_user), db: Session = 
     q = db.query(Order).options(joinedload(Order.user)).order_by(Order.id.desc())
     if status:
         q = q.filter(Order.status == status)
-    return [admin_order_out(o, False) for o in q.limit(500)]
+    return [admin_order_out(o, False) for o in q]
+
+
+@app.get("/api/admin/order-list")
+def order_list(
+    status: str = "",
+    page: int = Query(1, ge=1),
+    _: User = Depends(admin_user),
+    db: Session = Depends(get_db),
+):
+    counts = dict(db.query(Order.status, func.count(Order.id)).group_by(Order.status).all())
+    q = db.query(Order).options(joinedload(Order.user))
+    if status:
+        q = q.filter(Order.status == status)
+    return {
+        "counts": counts,
+        "total": q.count(),
+        "items": [
+            admin_order_out(o, False) for o in q.order_by(Order.id.desc()).offset((page - 1) * 50).limit(50)
+        ],
+    }
+
+
+@app.get("/api/admin/review-queue")
+def payment_queue(_: User = Depends(admin_user), db: Session = Depends(get_db)):
+    rows = (
+        db.query(Submission, Order)
+        .join(Order, Order.id == Submission.order_id)
+        .filter(Order.status == "payment_review", Submission.active.is_(True))
+        .order_by(Order.id)
+    )
+    return [
+        {
+            **admin_order_out(o, False),
+            "contract": o.contract,
+            "submissions": [
+                {
+                    "hash": c.tx_hash,
+                    "result": c.result,
+                    "active": True,
+                    "conflict": has_conflict(db, c),
+                    "credited": bool(db.get(IncomingReceipt, c.tx_hash)),
+                }
+            ],
+        }
+        for c, o in rows
+    ]
 
 
 class OrderPatch(BaseModel):
@@ -872,7 +968,7 @@ def admin_patch_order(
     with PAYMENT_LOCK:
         db.refresh(o)
         if p.status and p.status != o.status:
-            if p.status not in {"in_progress", "done"} or not o.paid_at:
+            if p.status not in {"paid", "in_progress", "done"} or not o.paid_at:
                 raise HTTPException(400, "Для изменения статуса требуется подтверждённая оплата")
             audit(db, admin.id, "order.status", oid, p.status)
             if o.user.telegram_id and p.status in ("in_progress", "done"):
@@ -965,7 +1061,9 @@ def admin_patch_item(
         i.placed_url = url
     if p.domain:
         domain = clean_domain(p.domain)
-        if len(domain) > 255 or not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]+", domain):
+        if len(domain) > 255 or not re.fullmatch(
+            r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]+", domain
+        ):
             raise HTTPException(422, "Проверьте домен донора")
         site = db.query(Site).filter_by(domain=domain).first()
         observed = assignment and assignment.observed and assignment.observed[0] == domain
@@ -1042,26 +1140,58 @@ def clean_domain(v: str) -> str:
 def parse_sites(text: str) -> list[dict]:
     """Строки: домен[;DR;трафик;страна;язык;категория]. Разделитель — таб, ; или , (вставка из Excel/Google Sheets)."""
     out = {}
-    for line in text.splitlines():
-        parts = [p.strip() for p in re.split(r"[\t;,]", line)]
-        d = clean_domain(parts[0]) if parts else ""
-        if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", d):
+    import csv
+
+    delimiter = "\t" if "\t" in text else ";" if ";" in text else ","
+    geo_header = False
+    for line, parts in enumerate(csv.reader(text.splitlines(), delimiter=delimiter), 1):
+        parts = [v.strip() for v in parts]
+        if line == 1 and len(parts) == 3 and parts[0].lower() in {"website", "domain", "домен"}:
+            geo_header = parts[2].lower() in {"geo", "country", "страна"}
+        if not any(parts) or (line == 1 and parts[0].lower() in {"website", "domain", "домен"}):
             continue
-        num = lambda k: int(re.sub(r"\D", "", parts[k]) or 0) if len(parts) > k else None
-        txt = lambda k: parts[k] if len(parts) > k else None
-        out[d] = {
-            "domain": d,
-            "dr": num(1),
-            "traffic": num(2),
-            "country": txt(3),
-            "language": txt(4),
-            "category": txt(5),
-        }
+        d = clean_domain(parts[0])
+        if (
+            not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}", d)
+            or len(d) > 255
+            or len(parts) > 6
+        ):
+            raise HTTPException(422, f"Строка {line}: проверьте домен и колонки")
+        short = len(parts) == 3 and (geo_header or not parts[2].isdigit())
+
+        def numeric(i):
+            if i >= len(parts) or not parts[i]:
+                return None
+            if (
+                not parts[i].isascii()
+                or not parts[i].isdigit()
+                or len(parts[i]) > 10
+                or int(parts[i]) > (100 if i == 1 else 2**31 - 1)
+            ):
+                raise HTTPException(422, f"Строка {line}: некорректное число")
+            return int(parts[i])
+
+        def field(i, limit):
+            if i >= len(parts) or not parts[i]:
+                return None
+            if len(parts[i]) > limit:
+                raise HTTPException(422, f"Строка {line}: слишком длинное значение")
+            return parts[i]
+
+        out[d] = dict(
+            domain=d,
+            dr=numeric(1),
+            traffic=None if short else numeric(2),
+            country=field(2 if short else 3, 64),
+            language=field(4, 64),
+            category=field(5, 128),
+        )
     return list(out.values())
 
 
 class TextIn(BaseModel):
-    text: str = Field(max_length=5_000_000)
+    text: str = Field("", max_length=5_000_000)
+    xlsx: str | None = Field(None, max_length=2700000)
 
 
 @app.get("/api/admin/sites")
@@ -1070,9 +1200,97 @@ def admin_sites(_: User = Depends(admin_user), db: Session = Depends(get_db)):
     return [{**site_out(s), "available": s.id in available} for s in db.query(Site).order_by(Site.domain)]
 
 
+def site_query(db, search, state):
+    available = planning.catalog(db, {}).with_entities(Site.id)
+    q = db.query(Site).filter(Site.domain.contains(search.strip().lower(), autoescape=True))
+    if state == "missing":
+        q = q.filter(Site.is_active.is_(True), ~Site.id.in_(available))
+    if state in ("active", "inactive"):
+        q = q.filter(Site.is_active.is_(state == "active"))
+    return q
+
+
+@app.get("/api/admin/catalog")
+def admin_catalog(
+    search: str = "",
+    state: str = "all",
+    page: int = Query(1, ge=1),
+    _: User = Depends(admin_user),
+    db: Session = Depends(get_db),
+):
+    q = site_query(db, search, state)
+    available = planning.catalog(db, {}).count()
+    all_sites = db.query(Site).count()
+    rows = q.order_by(Site.domain).offset((page - 1) * 50).limit(50).all()
+    suppliers = dict(
+        db.query(Offer.site_id, func.count(Offer.supplier_id))
+        .join(Supplier)
+        .filter(
+            Offer.site_id.in_([r.id for r in rows]),
+            Offer.active.is_(True),
+            Supplier.active.is_(True),
+            Offer.price >= 0,
+        )
+        .group_by(Offer.site_id)
+        .all()
+    )
+    return {
+        "total": q.count(),
+        "all": all_sites,
+        "available": available,
+        "items": [
+            {
+                **site_out(r),
+                "supplier_count": suppliers.get(r.id, 0),
+                "available": bool(r.is_active and suppliers.get(r.id)),
+            }
+            for r in rows
+        ],
+    }
+
+
+class SiteSelection(BaseModel):
+    all: bool = False
+    ids: list[SiteId] = Field(default=[], max_length=20000)
+    search: str = Field("", max_length=255)
+    state: str = "all"
+
+
+@app.post("/api/admin/catalog/deactivate")
+def deactivate(selection: SiteSelection, admin: User = Depends(admin_user), db: Session = Depends(get_db)):
+    q = site_query(db, selection.search, selection.state).filter(Site.is_active.is_(True))
+    q = q.filter(~Site.id.in_(selection.ids) if selection.all else Site.id.in_(selection.ids))
+    affected = (
+        db.query(OrderItem.order_id)
+        .join(Order)
+        .filter(
+            Order.status.in_(["paid", "in_progress"]),
+            OrderItem.client_domain.in_(q.with_entities(Site.domain)),
+        )
+        .distinct()
+        .all()
+    )
+    n = q.update({"is_active": False, "removed_at": now()}, synchronize_session=False)
+    if n:
+        audit(db, admin.id, "catalog.deactivate", "sites", str(n))
+    for (oid,) in affected:
+        admin_notice(db, f"Площадка оплаченного заказа #{oid} снята из каталога. Проверьте размещения.")
+    db.commit()
+    return {"removed": n}
+
+
 @app.post("/api/admin/sites/import")
 def admin_import(t: TextIn, admin: User = Depends(admin_user), db: Session = Depends(get_db)):
-    rows = parse_sites(t.text)
+    from importing import read_rows
+
+    if t.xlsx:
+        buf = io.StringIO()
+        csv.writer(buf, delimiter="\t").writerows(read_rows("", t.xlsx, 50000))
+        rows = parse_sites(buf.getvalue())
+    else:
+        rows = parse_sites(t.text)
+    if not rows:
+        raise HTTPException(422, "Файл пуст")
     # весь каталог, а не IN (...): SQLite не принимает больше 32766 параметров, а список поставщика бывает больше
     existing = {s.domain: s for s in db.query(Site)}
     added = updated = 0

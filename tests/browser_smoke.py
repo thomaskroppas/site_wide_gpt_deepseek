@@ -78,7 +78,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as sock:
             page.get_by_role("button", name="Войти", exact=True).click()
             expect(page.get_by_role("heading", name="Как заказать сквозные ссылки")).to_be_visible()
             page.get_by_role("button", name="Авто-подбор", exact=True).click()
-            expect(page.get_by_role("heading", name="Корзина", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Автоматический подбор", exact=True)).to_be_visible()
             for label, val in (("Акцептор", "example.org"), ("Анкор", "Тест"), ("Количество ссылок", "4")):
                 field = page.get_by_label(label, exact=True)
                 field.fill(val)
@@ -98,7 +98,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as sock:
                     ),
                 )
                 tab = device.new_page()
-                tab.goto(origin + "/cart", wait_until="domcontentloaded")
+                tab.goto(origin + "/auto", wait_until="domcontentloaded")
                 tab.get_by_text("Локальный вход администратора").click()
                 tab.get_by_label("Email администратора").fill("browser@example.test")
                 tab.get_by_label("Пароль").fill("fixture-local-only")
@@ -110,6 +110,9 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as sock:
             qty.press("Tab")
             for _, tab in devices:
                 expect(tab.get_by_label("Количество ссылок", exact=True)).to_have_value("5", timeout=5500)
+            for _, tab in devices:
+                tab.goto(origin + "/cart", wait_until="domcontentloaded")
+            page.get_by_role("button", name="В корзину", exact=True).click()
             page.get_by_role("button", name="Купить", exact=True).click()
             expect(page.get_by_role("heading", name="Заказ #1")).to_be_visible()
             for device, tab in devices:

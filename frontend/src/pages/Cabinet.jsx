@@ -1,3 +1,4 @@
+import { Select } from '../components/Controls'
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, download, fmtDate, ITEM_STATUS, STATUS } from '../api'
@@ -30,7 +31,10 @@ export function LinksTable({ oid, revision = 0 }) {
     [status, setStatus] = useState('')
   const params = new URLSearchParams({ search, status })
   const base = oid ? `/orders/${oid}` : '/links'
-  const [data, error] = useData((oid ? base + '/progress' : base) + '?' + params + '&page=' + page, revision)
+  const [data, error] = useData(
+    (oid ? base + '/progress' : base) + '?' + params + '&page=' + page,
+    revision,
+  )
   return (
     <section className="card">
       <div className="group-head">
@@ -61,7 +65,7 @@ export function LinksTable({ oid, revision = 0 }) {
             setPage(1)
           }}
         />
-        <select
+        <Select
           value={status}
           onChange={(e) => {
             setStatus(e.target.value)
@@ -74,7 +78,7 @@ export function LinksTable({ oid, revision = 0 }) {
               {v}
             </option>
           ))}
-        </select>
+        </Select>
       </div>
       {!data ? (
         <Feedback error={error} />
@@ -223,7 +227,10 @@ export function Projects() {
       if (data.errors.length) throw new Error(data.errors.join(' · '))
       if (!data.rows.length || !(await startMode('auto'))) return
       const cart = await api('/cart')
-      await api('/cart', { method: 'PATCH', body: { version: cart.version, op: 'import', rows: data.rows } })
+      await api('/cart', {
+        method: 'PATCH',
+        body: { version: cart.version, op: 'import', rows: data.rows },
+      })
       await reloadCart()
       notify('Группы добавлены в корзину')
     } catch (e) {

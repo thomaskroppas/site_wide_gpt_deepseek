@@ -1,3 +1,4 @@
+import { Select, Calendar } from '../components/Controls'
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, fmtDate, STATUS } from '../api'
@@ -27,15 +28,15 @@ export default function Orders() {
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
-        <select value={status} onChange={(e) => setStatus(e.target.value)}>
+        <Select value={status} onChange={(e) => setStatus(e.target.value)}>
           <option value="">Все статусы</option>
           {Object.entries(STATUS).map(([k, v]) => (
             <option key={k} value={k}>
               {v}
             </option>
           ))}
-        </select>
-        <input type="date" aria-label="Дата заказа" value={day} onChange={(e) => setDay(e.target.value)} />
+        </Select>
+        <Calendar aria-label="Дата заказа" value={day} onChange={(e) => setDay(e.target.value)} />
       </div>
       {!orders.length ? (
         <div className="card center empty">

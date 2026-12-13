@@ -54,39 +54,60 @@ export default function Login() {
       </section>
       <section className="auth-card card stack">
         <h2>Вход в личный кабинет</h2>
-        {link ? (
-          <>
-            <p>Откройте бота и подтвердите вход. Эта вкладка обновится автоматически.</p>
-            <a className="btn primary" href={link} target="_blank" rel="noreferrer">
-              Открыть Telegram
-            </a>
-            <button
-              className="btn ghost"
-              onClick={() =>
-                action(async () => {
-                  await api('/auth/challenge/cancel', { method: 'POST' })
-                  setLink('')
-                })
-              }
-            >
-              Отменить вход
-            </button>
-          </>
-        ) : (
-          <>
-            <button
-              className="btn primary"
-              disabled={!config.telegram_ready || busy}
-              onClick={() =>
-                action(async () => setLink((await api('/auth/challenge', { method: 'POST' })).link))
-              }
-            >
-              Войти через Telegram
-            </button>
-            {!config.telegram_ready && <p className="muted">Telegram-бот пока не настроен.</p>}
-          </>
+        {config.demo && (
+          <div className="stack">
+            <h3>Локальный деморежим</h3>
+            {[
+              ['client', 'Войти как клиент'],
+              ['admin', 'Войти как администратор'],
+            ].map(([role, label]) => (
+              <button
+                key={role}
+                className="btn primary"
+                disabled={busy}
+                onClick={() =>
+                  action(async () => signIn(await api('/demo/login/' + role, { method: 'POST' })))
+                }
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         )}
-        {config.dev_admin && (
+        {!config.demo &&
+          (link ? (
+            <>
+              <p>Откройте бота и подтвердите вход. Эта вкладка обновится автоматически.</p>
+              <a className="btn primary" href={link} target="_blank" rel="noreferrer">
+                Открыть Telegram
+              </a>
+              <button
+                className="btn ghost"
+                onClick={() =>
+                  action(async () => {
+                    await api('/auth/challenge/cancel', { method: 'POST' })
+                    setLink('')
+                  })
+                }
+              >
+                Отменить вход
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                className="btn primary"
+                disabled={!config.telegram_ready || busy}
+                onClick={() =>
+                  action(async () => setLink((await api('/auth/challenge', { method: 'POST' })).link))
+                }
+              >
+                Войти через Telegram
+              </button>
+              {!config.telegram_ready && <p className="muted">Telegram-бот пока не настроен.</p>}
+            </>
+          ))}
+        {!config.demo && config.dev_admin && (
           <details>
             <summary>Локальный вход администратора</summary>
             <form

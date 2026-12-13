@@ -1,3 +1,4 @@
+import { Select } from '../components/Controls'
 import { useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import QRCode from 'qrcode'
@@ -36,14 +37,14 @@ export default function Order() {
     }
   }, [id])
   async function repeat() {
-    if (cart.mode && !(await ask('Заменить текущую корзину данными заказа?'))) return
+    if (cart.count > 0 && !(await ask('Заменить текущую корзину данными заказа?'))) return
     try {
       await api('/orders/' + id + '/repeat', {
         method: 'POST',
         body: { version: cart.version, mode, replace: !!cart.mode },
       })
       await reloadCart()
-      nav('/cart')
+      nav(mode === 'targets' ? '/auto' : '/plan')
     } catch (e) {
       notify(e.detail?.message || e.message)
     }
@@ -74,11 +75,11 @@ export default function Order() {
           {order.links_count} × ${order.price_per_link} = ${order.total}
         </p>
         <div className="row">
-          <select value={mode} onChange={(e) => setMode(e.target.value)}>
+          <Select value={mode} onChange={(e) => setMode(e.target.value)}>
             <option value="copy">Повторить доноров и параметры</option>
             <option value="donors">Доноры с новыми акцепторами</option>
             <option value="targets">Подобрать других доноров</option>
-          </select>
+          </Select>
           <button className="btn sm" onClick={repeat}>
             Повторить в корзине
           </button>
@@ -105,7 +106,9 @@ function Payment({ o, onSubmit }) {
     setBusy(true)
     setError('')
     try {
-      onSubmit(await api('/orders/' + o.id + '/payment', { method: 'POST', body: { tx_hash: hash.trim() } }))
+      onSubmit(
+        await api('/orders/' + o.id + '/payment', { method: 'POST', body: { tx_hash: hash.trim() } }),
+      )
       setHash('')
     } catch (e) {
       setError(e.message)
@@ -147,7 +150,12 @@ function Payment({ o, onSubmit }) {
         {o.status === 'payment_review' && <p className="alert info">{o.payment_message}</p>}
         <label>
           Хэш транзакции
-          <input value={hash} onChange={(e) => setHash(e.target.value)} autoComplete="off" maxLength="128" />
+          <input
+            value={hash}
+            onChange={(e) => setHash(e.target.value)}
+            autoComplete="off"
+            maxLength="128"
+          />
         </label>
         <button
           className="btn primary"

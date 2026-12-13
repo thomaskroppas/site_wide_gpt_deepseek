@@ -113,7 +113,10 @@ def report(
     if format == "xlsx":
         buf = io.BytesIO()
         wb.save(buf)
-        payload, content = buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        payload, content = (
+            buf.getvalue(),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
     else:
         payload, content = "\ufeff" + stream.getvalue(), "text/csv"
     return Response(
@@ -144,7 +147,8 @@ def overview(user: User = Depends(current_user), db: Session = Depends(get_db)):
     return {
         "orders": orders.count(),
         "projects": [
-            p.name for p in db.query(Project).filter_by(user_id=user.id).order_by(Project.id.desc()).limit(5)
+            p.name
+            for p in db.query(Project).filter_by(user_id=user.id).order_by(Project.id.desc()).limit(5)
         ],
         "in_progress": orders.filter_by(status="in_progress").count(),
         "links": count or 0,
@@ -194,7 +198,10 @@ def projects(user: User = Depends(current_user), db: Session = Depends(get_db)):
 @router.post("/projects")
 @router.put("/projects/{pid}")
 def save_project(
-    p: ProjectData, pid: int | None = None, user: User = Depends(current_user), db: Session = Depends(get_db)
+    p: ProjectData,
+    pid: int | None = None,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
 ):
     project = (
         db.query(Project).filter_by(id=pid, user_id=user.id).first() if pid else Project(user_id=user.id)
@@ -242,7 +249,11 @@ def repeat(oid: int, p: Repeat, user: User = Depends(current_user), db: Session 
             if domain not in available:
                 missing.append(domain)
             else:
-                g["siteIds"].append(available[domain])
+                sid = available[domain]
+                amounts = g.setdefault("quantities", {})
+                if str(sid) not in amounts:
+                    g["siteIds"].append(sid)
+                amounts[str(sid)] = amounts.get(str(sid), 0) + 1
     if missing:
         raise HTTPException(409, f"Доноры недоступны ({len(missing)}): " + ", ".join(missing[:10]))
     content = {

@@ -1,3 +1,4 @@
+import { Calendar } from './Controls'
 import { useState } from 'react'
 
 export function EditField({ label, value, onSave, type = 'text', ...props }) {
@@ -9,6 +10,18 @@ export function EditField({ label, value, onSave, type = 'text', ...props }) {
     setDraft(null)
     setCommit(null)
   }
+  if (type === 'date')
+    return (
+      <label>
+        {label}
+        <Calendar
+          aria-label={label}
+          value={value}
+          min={props.min}
+          onChange={(e) => onSave(e.target.value)}
+        />
+      </label>
+    )
   return (
     <label>
       {label}
@@ -43,21 +56,36 @@ export default function GroupFields({ group: g, edit, auto }) {
           type="number"
           min="1"
           max="100000"
-          value={g.count}
+          value={g.count || ''}
           onSave={(count) => edit({ count })}
         />
       )}
+      {auto && (
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={g.exclude}
+            onChange={(e) => edit({ exclude: e.target.checked })}
+          />
+          Исключить ранее купленные доноры
+        </label>
+      )}
       <label className="check">
-        <input type="checkbox" checked={g.exclude} onChange={(e) => edit({ exclude: e.target.checked })} />
-        Исключить ранее купленные доноры
-      </label>
-      <label className="check">
-        <input type="checkbox" checked={g.useDates} onChange={(e) => edit({ useDates: e.target.checked })} />
+        <input
+          type="checkbox"
+          checked={g.useDates}
+          onChange={(e) => edit({ useDates: e.target.checked })}
+        />
         Указать дату
       </label>
       {g.useDates && (
         <div className="dates">
-          <EditField label="С" value={g.date_from} type="date" onSave={(date_from) => edit({ date_from })} />
+          <EditField
+            label="С"
+            value={g.date_from}
+            type="date"
+            onSave={(date_from) => edit({ date_from })}
+          />
           <EditField
             label="По"
             value={g.date_to}
@@ -65,19 +93,6 @@ export default function GroupFields({ group: g, edit, auto }) {
             min={g.date_from}
             onSave={(date_to) => edit({ date_to })}
           />
-          {g.date_to > g.date_from && (
-            <label
-              className="check"
-              title="При включении количество размещений в разные дни может отличаться: например, завтра — 10, послезавтра — 42 и далее до конца выбранного периода. Общее количество ссылок не меняется"
-            >
-              <input
-                type="checkbox"
-                checked={g.randomDates}
-                onChange={(e) => edit({ randomDates: e.target.checked })}
-              />
-              Распределить рандомно по датам
-            </label>
-          )}
         </div>
       )}
     </div>

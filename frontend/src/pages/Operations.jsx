@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react'
+import { encodeFile } from '../components/ImportGroups'
+import { Select, Calendar } from '../components/Controls'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, fmtDate } from '../api'
 import { Feedback, useData } from './Cabinet'
 import { ask, notify } from '../components/Dialog'
 
-const emptySupplier = { name: '', contact: '', note: '', priority: 0, active: true }
+const emptySupplier = { name: '', contact: '', note: '', active: true }
 export function Suppliers() {
   const [rev, bump] = useState(0),
     [list, error] = useData('/admin/suppliers', rev),
@@ -15,7 +17,9 @@ export function Suppliers() {
     [preview, setPreview] = useState(null),
     [file, setFile] = useState(null)
   const [msg, setMsg] = useState('')
+  const key = useRef(crypto.randomUUID())
   function pick(v) {
+    key.current = crypto.randomUUID()
     edit(v)
     setPreview(null)
     setMsg('')
@@ -26,7 +30,20 @@ export function Suppliers() {
     try {
       const row = await api('/admin/suppliers' + (s.id ? '/' + s.id : ''), {
         method: s.id ? 'PUT' : 'POST',
-        body: s,
+        body: {
+          ...s,
+          request_key: key.current,
+          ...(!s.id && file
+            ? {
+                offers: {
+                  ...(file.name.toLowerCase().endsWith('.xlsx')
+                    ? { xlsx: await encodeFile(file) }
+                    : { text: await file.text() }),
+                  common_price: price || null,
+                },
+              }
+            : {}),
+        },
       })
       edit(row)
       bump(rev + 1)
@@ -37,8 +54,12 @@ export function Suppliers() {
   }
   async function prices(apply) {
     try {
-      let xlsx
-      if (file) {
+      let xlsx,
+        content = text
+      if (file && !file.name.toLowerCase().endsWith('.xlsx')) {
+        if (file.size > 2000000) throw new Error('Файл больше 2 МБ')
+        content = await file.text()
+      } else if (file) {
         if (file.size > 2000000) throw new Error('Файл больше 2 МБ')
         let b = ''
         for (const v of new Uint8Array(await file.arrayBuffer())) b += String.fromCharCode(v)
@@ -46,7 +67,7 @@ export function Suppliers() {
       }
       const r = await api('/admin/suppliers/' + s.id + '/offers', {
         method: 'POST',
-        body: { text, xlsx, common_price: price || null, remove_missing: remove, apply },
+        body: { text: content, xlsx, common_price: price || null, remove_missing: remove, apply },
       })
       setPreview(apply ? null : r)
       setMsg(apply ? 'Прайс сохранён' : '')
@@ -76,17 +97,10 @@ export function Suppliers() {
           name: 'Название',
           contact: 'Контакт',
           note: 'Внутренний комментарий',
-          priority: 'Приоритет',
         }).map(([k, label]) => (
           <label key={k}>
             {label}
-            <input
-              type={k === 'priority' ? 'number' : 'text'}
-              value={s[k] ?? ''}
-              onChange={(e) =>
-                edit({ ...s, [k]: k === 'priority' ? Number(e.target.value) : e.target.value })
-              }
-            />
+            <input type="text" value={s[k] ?? ''} onChange={(e) => edit({ ...s, [k]: e.target.value })} />
           </label>
         ))}
         <label className="check">
@@ -97,6 +111,33 @@ export function Suppliers() {
           />
           Активен
         </label>
+        {!s.id && (
+          <>
+            <label className="btn file">
+              Прикрепить список сайтов
+              <input
+                type="file"
+                accept=".xlsx,.tsv,.csv,.txt"
+                onChange={(e) => setFile(e.target.files[0])}
+              />
+            </label>
+            {file && (
+              <>
+                <span>{file.name}</span>
+                <label>
+                  Общая цена для списка
+                  <input
+                    type="number"
+                    min="0"
+                    step=".0001"
+                    value={price}
+                    onChange={(e) => setPrice(e.target.value)}
+                  />
+                </label>
+              </>
+            )}
+          </>
+        )}
         <button className="btn" disabled={!s.name.trim()} onClick={save}>
           Сохранить поставщика
         </button>
@@ -114,15 +155,18 @@ export function Suppliers() {
               }}
             />
           </label>
-          <input
-            type="file"
-            key={s.id}
-            accept=".xlsx"
-            onChange={(e) => {
-              setFile(e.target.files[0])
-              setPreview(null)
-            }}
-          />
+          <label className="btn file">
+            Загрузить или обновить прайс
+            <input
+              type="file"
+              key={s.id}
+              accept=".xlsx,.csv,.tsv,.txt"
+              onChange={(e) => {
+                setFile(e.target.files[0])
+                setPreview(null)
+              }}
+            />
+          </label>
           <label>
             Общая цена для списка
             <input
@@ -190,7 +234,48 @@ const results = {
   unavailable: 'TronGrid недоступен',
   failed: 'Транзакция завершилась ошибкой',
 }
-export function Review({ order: o, update }) {
+function PaymentChecks({ claim: c }) {
+  const unknown = 'Нет результата',
+    ok = 'Подтверждено',
+    r = c.result
+  const receipt = [
+    'verified',
+    'wrong_amount',
+    'wrong_recipient',
+    'wrong_token',
+    'ambiguous',
+    'too_early',
+    'failed',
+  ].includes(r)
+  const timed = ['verified', 'wrong_amount', 'wrong_recipient', 'wrong_token', 'ambiguous'].includes(r)
+  const token = ['verified', 'wrong_amount', 'wrong_recipient'].includes(r)
+  const rows = [
+    ['Подтверждение сети TRON', receipt ? ok : r === 'unconfirmed' ? 'Ожидается' : unknown],
+    ['Время операции', timed ? ok : r === 'too_early' ? 'Ранее создания заказа' : unknown],
+    [
+      'Сеть и контракт USDT TRC20',
+      token ? ok : r === 'wrong_token' ? 'Событие USDT не прошло проверку' : unknown,
+    ],
+    [
+      'Адрес получателя',
+      ['verified', 'wrong_amount'].includes(r) ? ok : r === 'wrong_recipient' ? 'Не совпадает' : unknown,
+    ],
+    ['Сумма', r === 'verified' ? ok : r === 'wrong_amount' ? 'Не совпадает' : unknown],
+    ['Зачёт хэша', c.credited ? 'Уже зачтён' : 'Свободен'],
+    ['Конфликт заявок', c.conflict ? 'Есть' : 'Нет'],
+  ]
+  return (
+    <dl className="payment-checks">
+      {rows.map(([key, v]) => (
+        <div key={key}>
+          <dt>{key}</dt>
+          <dd>{v}</dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+export function Review({ order: o, update, reload }) {
   const [wallet, setWallet] = useState(''),
     [reason, setReason] = useState(''),
     [busy, setBusy] = useState(false)
@@ -200,6 +285,7 @@ export function Review({ order: o, update }) {
       await fn()
     } catch (e) {
       notify(e.message)
+      reload?.()
     } finally {
       setBusy(false)
     }
@@ -227,7 +313,10 @@ export function Review({ order: o, update }) {
             className="btn"
             onClick={() =>
               call(async () => {
-                await api(`/admin/orders/${o.id}/legacy-wallet`, { method: 'PUT', body: { wallet, reason } })
+                await api(`/admin/orders/${o.id}/legacy-wallet`, {
+                  method: 'PUT',
+                  body: { wallet, reason },
+                })
                 update(await api('/admin/orders/' + o.id))
               })
             }
@@ -242,6 +331,7 @@ export function Review({ order: o, update }) {
           {o.submissions.map((c) => (
             <div key={c.hash}>
               <code className="break">{c.hash}</code>
+              <PaymentChecks claim={c} />
               <p>
                 {results[c.result] || c.result}
                 {c.conflict ? ' · Конфликт заявок' : ''}
@@ -367,7 +457,9 @@ export function Distribution({ o }) {
             </table>
           </div>
           {data.price_changes > 0 && (
-            <p className="alert">С оформления изменилась закупочная цена для {data.price_changes} позиций.</p>
+            <p className="alert">
+              С оформления изменилась закупочная цена для {data.price_changes} позиций.
+            </p>
           )}
           <details>
             <summary>Позиции выбранного плана</summary>
@@ -381,7 +473,8 @@ export function Distribution({ o }) {
             {data.plans[algorithm].positions.length > 100 && <p>Показаны первые 100 позиций.</p>}
           </details>
           <p>
-            Разница стоимости B − A: {(Number(data.plans.B.cost) - Number(data.plans.A.cost)).toFixed(4)} USDT
+            Разница стоимости B − A: {(Number(data.plans.B.cost) - Number(data.plans.A.cost)).toFixed(4)}{' '}
+            USDT
           </p>
           {!!data.missing.length && (
             <p className="alert error">Без предложения {data.missing.length} позиций</p>
@@ -442,6 +535,11 @@ function BatchCard({ b, refresh }) {
         )}{' '}
         · {b.state} · {fmtDate(b.synced_at) || 'Синхронизации ещё не было'}
       </p>
+      {b.url?.startsWith('/api/admin/demo/sheets/') && (
+        <button className="btn sm" onClick={() => act(b.url.slice(4) + '/done', 'POST')}>
+          Отметить Done в демотаблице
+        </button>
+      )}
       {b.state === 'awaiting_reconciliation' && (
         <button
           className="btn"
@@ -458,7 +556,10 @@ function BatchCard({ b, refresh }) {
         </button>
       )}
       <div className="row">
-        <button className="btn sm" onClick={() => act('/admin/google/batches/' + b.id + '/refresh', 'POST')}>
+        <button
+          className="btn sm"
+          onClick={() => act('/admin/google/batches/' + b.id + '/refresh', 'POST')}
+        >
           Обновить прогресс
         </button>
         <button
@@ -480,7 +581,6 @@ function BatchCard({ b, refresh }) {
         <button
           className="btn sm"
           aria-label="Изменить"
-          title="Изменить"
           onClick={() => {
             setHash(b.payout_hash || '')
             setAmount(b.payout_amount ?? b.cost)
@@ -492,7 +592,6 @@ function BatchCard({ b, refresh }) {
         <button
           className="btn sm"
           aria-label="Сохранить"
-          title="Сохранить"
           disabled={
             !edit ||
             !/^[a-f0-9]{64}$/i.test(hash.trim()) ||
@@ -501,7 +600,11 @@ function BatchCard({ b, refresh }) {
               note === (b.payout_comment || ''))
           }
           onClick={() =>
-            act('/admin/batches/' + b.id + '/payout', 'PUT', { tx_hash: hash.trim(), amount, comment: note })
+            act('/admin/batches/' + b.id + '/payout', 'PUT', {
+              tx_hash: hash.trim(),
+              amount,
+              comment: note,
+            })
           }
         >
           💾
@@ -569,7 +672,10 @@ export function Batches() {
 export function Finance() {
   const [start, setStart] = useState(''),
     [end, setEnd] = useState('')
+  const [supplier, setSupplier] = useState(''),
+    [suppliers] = useData('/admin/suppliers')
   const params = new URLSearchParams()
+  if (supplier) params.set('supplier_id', supplier)
   if (start) params.set('start', start)
   if (end) params.set('end', end)
   const [d, e] = useData('/admin/finance?' + params)
@@ -577,12 +683,31 @@ export function Finance() {
     <>
       <h2>Финансы</h2>
       <div className="filters">
+        <Select aria-label="Поставщик" value={supplier} onChange={(e) => setSupplier(e.target.value)}>
+          <option value="">Все поставщики</option>
+          {suppliers?.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.name}
+            </option>
+          ))}
+        </Select>
         <label>
-          С<input type="date" value={start} onChange={(e) => setStart(e.target.value)} />
+          С
+          <Calendar
+            aria-label="Начало периода"
+            max={end}
+            value={start}
+            onChange={(e) => setStart(e.target.value)}
+          />
         </label>
         <label>
           По
-          <input type="date" value={end} onChange={(e) => setEnd(e.target.value)} />
+          <Calendar
+            aria-label="Конец периода"
+            min={start}
+            value={end}
+            onChange={(e) => setEnd(e.target.value)}
+          />
         </label>
       </div>
       {!d ? (
@@ -605,26 +730,29 @@ export function Finance() {
               </div>
             ))}
           </dl>
-          <table>
-            <thead>
-              <tr>
-                {['Поставщик', 'Ссылок', 'Начислено', 'Оплачено', 'Остаток'].map((k) => (
-                  <th key={k}>{k}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {Object.entries(d.suppliers).map(([s, r]) => (
-                <tr key={s}>
-                  <td>#{s}</td>
-                  <td>{r.links}</td>
-                  <td>{r.cost}</td>
-                  <td>{r.paid}</td>
-                  <td>{r.balance}</td>
+          <div className="table-wrap">
+            {' '}
+            <table>
+              <thead>
+                <tr>
+                  {['Поставщик', 'Ссылок', 'Начислено', 'Оплачено', 'Остаток'].map((k) => (
+                    <th key={k}>{k}</th>
+                  ))}
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {Object.entries(d.suppliers).map(([s, r]) => (
+                  <tr key={s}>
+                    <td>#{s}</td>
+                    <td>{r.links}</td>
+                    <td>{r.cost}</td>
+                    <td>{r.paid}</td>
+                    <td>{r.balance}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
     </>
@@ -742,7 +870,13 @@ export function AssignmentControls({ item, done }) {
         {item.disputed && <p className="alert">Расхождение строки · {JSON.stringify(item.observed)}</p>}
         <label>
           Уточнённая себестоимость
-          <input type="number" step=".0001" min="0" value={cost} onChange={(e) => setCost(e.target.value)} />
+          <input
+            type="number"
+            step=".0001"
+            min="0"
+            value={cost}
+            onChange={(e) => setCost(e.target.value)}
+          />
         </label>
         <button
           className="btn sm"
@@ -776,7 +910,7 @@ export function AssignmentControls({ item, done }) {
             <p>Предложений нет</p>
           ) : (
             <>
-              <select
+              <Select
                 aria-label="Альтернативный поставщик"
                 value={sid}
                 onChange={(e) => setSid(e.target.value)}
@@ -786,7 +920,7 @@ export function AssignmentControls({ item, done }) {
                     #{o.supplier_id} · {o.price} USDT
                   </option>
                 ))}
-              </select>
+              </Select>
               <label>
                 Причина замены
                 <input value={reason} onChange={(e) => setReason(e.target.value)} />

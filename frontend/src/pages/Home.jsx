@@ -1,13 +1,12 @@
 import { Link, useNavigate } from 'react-router-dom'
 import { useApp } from '../App'
-import { ask } from '../components/Dialog'
 
 export default function Home() {
   const { config, startMode } = useApp()
   const nav = useNavigate()
   const startAuto = async () => {
     if (!(await startMode('auto'))) return
-    nav('/cart')
+    nav('/auto')
   }
   return (
     <>
@@ -22,9 +21,9 @@ export default function Home() {
             <h2>Каталог сайтов</h2>
             <ol>
               <li>Откройте каталог и отметьте нужные сайты (можно «Выбрать все» по фильтру).</li>
-              <li>Нажмите «Заказать».</li>
+              <li>Укажите количество ссылок напротив каждого донора.</li>
               <li>
-                В корзине укажите акцепторы и анкоры — доноры распределятся по ним <b>равномерно</b>.
+                Укажите акцепторы и анкоры — доноры распределятся по ним <b>равномерно</b>.
               </li>
               <li>Проверьте корзину и оплатите.</li>
             </ol>

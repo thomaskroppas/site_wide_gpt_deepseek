@@ -1,4 +1,4 @@
-import { Link } from 'react-router-dom'
+import { Groups, ReviewButton } from './Plan'
 import { useApp } from '../App'
 import SitePicker from '../components/SitePicker'
 
@@ -23,12 +23,8 @@ export default function Sites() {
       </div>
       <Mode mode="sites" label="Выбрать сайты для заказа">
         <SitePicker />
-        <div className="sticky-bar">
-          <span>Выбрано {cart.count}</span>
-          <Link className="btn primary" to="/cart">
-            В корзину
-          </Link>
-        </div>
+        <Groups />
+        <ReviewButton />
       </Mode>
     </>
   )

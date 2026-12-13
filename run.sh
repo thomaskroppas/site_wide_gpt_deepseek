@@ -29,4 +29,4 @@ fi
 .venv/bin/python -m pip install -q -r backend/requirements.txt
 (cd frontend && { [ -d node_modules ] || npm ci --silent; } && npm run build --silent)
 echo "Sitewide: $SITE_URL"
-exec .venv/bin/python -m uvicorn main:app --app-dir backend --no-access-log --host 127.0.0.1 --port "$PORT"
+exec .venv/bin/python backend/server.py --port "$PORT"

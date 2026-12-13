@@ -27,7 +27,7 @@ def read_rows(text, xlsx, limit, delimiter="\t"):
         if sheet.max_column and sheet.max_column > 10:
             raise ValueError()
         out = []
-        for i, row in enumerate(sheet.iter_rows(max_col=4)):
+        for i, row in enumerate(sheet.iter_rows(max_col=sheet.max_column or 10)):
             if i > limit:
                 raise ValueError()
             values = [str(c.value) if c.value is not None else "" for c in row]

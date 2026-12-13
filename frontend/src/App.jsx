@@ -1,5 +1,5 @@
-import { createContext, useContext, useEffect, useRef, useState } from 'react'
-import { Navigate, NavLink, Route, Routes, useNavigate } from 'react-router-dom'
+import { lazy, Suspense, createContext, useContext, useEffect, useRef, useState } from 'react'
+import { Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { api } from './api'
 import Login from './pages/Login'
 import Home from './pages/Home'
@@ -8,7 +8,7 @@ import Plan from './pages/Plan'
 import Cart from './pages/Cart'
 import Orders from './pages/Orders'
 import Order from './pages/Order'
-import Admin from './pages/Admin'
+const Admin = lazy(() => import('./pages/Admin'))
 import { Overview, LinksTable, Projects, Payments } from './pages/Cabinet'
 import About from './pages/About'
 import Dialogs, { ask, notify } from './components/Dialog'
@@ -19,7 +19,7 @@ export const useApp = () => useContext(Ctx)
 export default function App() {
   const [user, setUserState] = useState(null)
   const setUser = (u) => {
-    if (u?.theme) document.documentElement.dataset.theme = u.theme
+    document.documentElement.dataset.theme = u?.theme || 'light'
     setUserState(u)
   }
   const [config, setConfig] = useState(null)
@@ -43,8 +43,7 @@ export default function App() {
       while (localEdits.current.has(version)) version = localEdits.current.get(version)
       try {
         const updated = await api('/cart', { method: 'PATCH', body: { ...patch, version } })
-        if (patch.op === 'group' && updated.version > version)
-          localEdits.current.set(version, updated.version)
+        if (updated.version > version) localEdits.current.set(version, updated.version)
         if (localEdits.current.size > 100) localEdits.current.delete(localEdits.current.keys().next().value)
         updateCart(updated)
         return true
@@ -61,7 +60,13 @@ export default function App() {
   }
   const startMode = async (mode) => {
     if (cart.mode === mode) return true
-    if (cart.mode && !(await ask('Заменить текущую корзину?'))) return false
+    const occupied =
+      cart.mode === 'auto'
+        ? cart.groups.some(
+            (g) => g.count > 0 && (g.count_requested || g.acceptor || g.anchor || g.count !== 1),
+          )
+        : cart.count > 0
+    if (occupied && !(await ask('Заменить текущую корзину?'))) return false
     return change({ op: 'mode', mode })
   }
   useEffect(() => {
@@ -158,12 +163,22 @@ export default function App() {
             <Route path="/projects" element={<Projects />} />
             <Route path="/payments" element={<Payments />} />
             <Route path="/sites" element={<Sites />} />
+            <Route path="/auto" element={<Plan auto />} />
             <Route path="/plan" element={<Plan />} />
             <Route path="/cart" element={<Cart />} />
             <Route path="/orders" element={<Orders />} />
             <Route path="/orders/:id" element={<Order />} />
             <Route path="/about" element={<About />} />
-            {user.is_admin && <Route path="/admin/*" element={<Admin />} />}
+            {user.is_admin && (
+              <Route
+                path="/admin/*"
+                element={
+                  <Suspense fallback={<p>Загрузка…</p>}>
+                    <Admin />
+                  </Suspense>
+                }
+              />
+            )}
             <Route path="*" element={<Navigate to="/" />} />
           </Routes>
         </Shell>
@@ -180,6 +195,9 @@ export default function App() {
 function Shell({ children }) {
   const { user, signOut, cart, config } = useApp()
   const nav = useNavigate()
+  const [menu, setMenu] = useState(false)
+  const location = useLocation()
+  useEffect(() => setMenu(false), [location.pathname])
   const count = cart.count
   useEffect(() => {
     if (!count) return
@@ -199,11 +217,21 @@ function Shell({ children }) {
   }, [!!count])
   return (
     <div className="shell">
-      <aside className="sidebar">
-        <NavLink to="/" className="logo">
-          <span className="logo-mark">↗</span> Sitewide
-        </NavLink>
-        <nav>
+      <aside className={'sidebar' + (menu ? ' expanded' : '')}>
+        <div className="sidebar-head">
+          <NavLink to="/" className="logo">
+            <span className="logo-mark">↗</span> {config.demo ? 'Sitewide · Демо' : 'Sitewide'}
+          </NavLink>
+          <button
+            className="btn sm menu-toggle"
+            aria-expanded={menu}
+            aria-controls="site-nav"
+            onClick={() => setMenu(!menu)}
+          >
+            Меню
+          </button>
+        </div>
+        <nav id="site-nav">
           <NavLink to="/" end>
             Главная
           </NavLink>
@@ -218,8 +246,8 @@ function Shell({ children }) {
               <NavLink to="/payments">Платежи</NavLink>
             </>
           )}
-          {config.telegram_bot && (
-            <a href={`https://t.me/${config.telegram_bot}?start=support`} target="_blank" rel="noreferrer">
+          {config.support_url && (
+            <a href={config.support_url} target="_blank" rel="noreferrer">
               Поддержка
             </a>
           )}

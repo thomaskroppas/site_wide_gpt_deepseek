@@ -1,4 +1,16 @@
-import { AssignmentControls, Suppliers, Review, Distribution, Batches, Finance, Journal } from './Operations'
+import { useApp } from '../App'
+import { encodeFile } from '../components/ImportGroups'
+import { Select, Calendar } from '../components/Controls'
+import { useData, Feedback } from './Cabinet'
+import {
+  AssignmentControls,
+  Suppliers,
+  Review,
+  Distribution,
+  Batches,
+  Finance,
+  Journal,
+} from './Operations'
 import { ask, notify } from '../components/Dialog'
 import { useEffect, useMemo, useState } from 'react'
 import { Link, NavLink, Route, Routes, useParams } from 'react-router-dom'
@@ -23,7 +35,7 @@ export default function Admin() {
       </div>
       <Routes>
         <Route index element={<AdminOrders key="all" />} />
-        <Route path="review" element={<AdminOrders key="review" initial="payment_review" />} />
+        <Route path="review" element={<PaymentQueue />} />
         <Route path="suppliers" element={<Suppliers />} />
         <Route path="batches" element={<Batches />} />
         <Route path="finance" element={<Finance />} />
@@ -35,70 +47,139 @@ export default function Admin() {
   )
 }
 
-function AdminOrders({ initial = '' }) {
-  const [status, setStatus] = useState(initial)
-  const [orders, setOrders] = useState(null)
-  useEffect(() => {
-    api(`/admin/orders?status=${status}`)
-      .then(setOrders)
-      .catch((e) => notify(e.message))
-  }, [status])
+function Client({ order: o }) {
+  return o.user_url ? (
+    <a href={o.user_url} target="_blank" rel="noreferrer">
+      {o.user}
+    </a>
+  ) : (
+    o.user
+  )
+}
+function StatusEdit({ order: o, save }) {
+  const options = o.paid_at ? ['paid', 'in_progress', 'done'] : [o.status]
+  return (
+    <Select aria-label={'Статус заказа #' + o.id} value={o.status} onChange={(e) => save(e.target.value)}>
+      {options.map((k) => (
+        <option key={k} value={k}>
+          {STATUS[k] || k}
+        </option>
+      ))}
+    </Select>
+  )
+}
+function Pager({ page, setPage, total }) {
+  return (
+    total > 50 && (
+      <div className="row">
+        <button className="btn sm" disabled={page === 1} onClick={() => setPage(page - 1)}>
+          Назад
+        </button>
+        {page} / {Math.ceil(total / 50)}
+        <button className="btn sm" disabled={page * 50 >= total} onClick={() => setPage(page + 1)}>
+          Далее
+        </button>
+      </div>
+    )
+  )
+}
+function AdminOrders() {
+  const [status, setStatus] = useState(''),
+    [page, setPage] = useState(1),
+    [rev, refresh] = useState(0)
+  const [d, error] = useData('/admin/order-list?' + new URLSearchParams({ status, page }), rev)
+  async function save(o, value) {
+    try {
+      await api('/admin/orders/' + o.id, { method: 'PATCH', body: { status: value } })
+    } catch (e) {
+      notify(e.message)
+    } finally {
+      refresh((n) => n + 1)
+    }
+  }
+  if (!d) return <Feedback error={error} />
   return (
     <>
-      <div className="filters">
-        <select value={status} onChange={(e) => setStatus(e.target.value)}>
-          <option value="">Все статусы</option>
-          {Object.entries(STATUS).map(([k, v]) => (
-            <option key={k} value={k}>
-              {v}
-            </option>
+      <div className="chips">
+        {Object.entries(STATUS)
+          .filter(([k]) => !['cancelled', 'expired'].includes(k) || d.counts[k])
+          .map(([k, label]) => (
+            <button
+              className={'chip ' + k}
+              key={k}
+              aria-pressed={status === k}
+              onClick={() => {
+                setStatus(status === k ? '' : k)
+                setPage(1)
+              }}
+            >
+              {label} · {d.counts[k] || 0}
+            </button>
           ))}
-        </select>
       </div>
       <div className="table-wrap card flush">
         <table>
           <thead>
             <tr>
-              <th>№</th>
-              <th>Дата</th>
-              <th>Клиент</th>
-              <th>Ссылок</th>
-              <th>Сумма</th>
-              <th>К оплате</th>
-              <th>Статус</th>
+              {['№', 'Дата', 'Клиент', 'Ссылок', 'Сумма', 'Статус'].map((k) => (
+                <th key={k}>{k}</th>
+              ))}
             </tr>
           </thead>
           <tbody>
-            {(orders || []).map((o) => (
+            {d.items.map((o) => (
               <tr key={o.id}>
                 <td>
-                  <Link to={`/admin/orders/${o.id}`}>#{o.id}</Link>
+                  <Link to={'/admin/orders/' + o.id}>#{o.id}</Link>
                 </td>
                 <td>{fmtDate(o.created_at)}</td>
-                <td>{o.user}</td>
+                <td>
+                  <Client order={o} />
+                </td>
                 <td>{o.links_count}</td>
                 <td>${o.total}</td>
-                <td>{fmtUsdt(o.pay_amount)}</td>
                 <td>
-                  <span className={`badge ${o.status}`}>{STATUS[o.status]}</span>
+                  <StatusEdit order={o} save={(v) => save(o, v)} />
                 </td>
               </tr>
             ))}
-            {orders && !orders.length && (
-              <tr>
-                <td colSpan="7" className="center muted">
-                  Заказов нет
-                </td>
-              </tr>
-            )}
           </tbody>
         </table>
+        {!d.items.length && <p className="center">Заказов нет</p>}
       </div>
+      <Pager page={page} setPage={setPage} total={d.total} />
     </>
   )
 }
-
+function PaymentQueue() {
+  const [rev, refresh] = useState(0),
+    [rows, error] = useData('/admin/review-queue', rev)
+  return (
+    <>
+      <h2>Проверка платежей</h2>
+      {!rows ? (
+        <Feedback error={error} />
+      ) : rows.length ? (
+        rows.map((o) => (
+          <section className="card" key={o.id}>
+            <h3>
+              <Link to={'/admin/orders/' + o.id}>Заказ #{o.id}</Link>
+            </h3>
+            <Client order={o} />
+            <p>
+              {o.pay_amount} USDT · {o.network} · Контракт {o.contract} · Адрес {o.wallet}
+            </p>
+            <Review order={o} update={() => refresh((n) => n + 1)} reload={() => refresh((n) => n + 1)} />
+          </section>
+        ))
+      ) : (
+        <p>Платежей, ожидающих проверки, нет.</p>
+      )}
+    </>
+  )
+}
 function AdminOrder() {
+  const { config } = useApp()
   const { id } = useParams()
   const [o, setO] = useState(null)
   const [note, setNote] = useState('')
@@ -124,6 +205,9 @@ function AdminOrder() {
       setO(await api(`/admin/orders/${id}`, { method: 'PATCH', body }))
       setMsg('Сохранено')
     } catch (e) {
+      api('/admin/orders/' + id)
+        .then(setO)
+        .catch((error) => notify(error.message))
       setMsg(e.message)
     }
   }
@@ -155,14 +239,16 @@ function AdminOrder() {
         </div>
         <dl className="kv">
           <dt>Клиент</dt>
-          <dd>{o.user}</dd>
+          <dd>
+            <Client order={o} />
+          </dd>
           <dt>Создан</dt>
           <dd>{new Date(o.created_at + 'Z').toLocaleString('ru-RU')}</dd>
           <dt>Сумма / к оплате</dt>
           <dd>
             ${o.total} / {fmtUsdt(o.pay_amount)} USDT
           </dd>
-          {o.tx_id && (
+          {o.tx_id && !config.demo && (
             <>
               <dt>Транзакция</dt>
               <dd>
@@ -176,13 +262,7 @@ function AdminOrder() {
         <div className="row wrap">
           <label>
             Статус
-            <select value={o.status} onChange={(e) => patch({ status: e.target.value })}>
-              {Object.entries(STATUS).map(([k, v]) => (
-                <option key={k} value={k}>
-                  {v}
-                </option>
-              ))}
-            </select>
+            <StatusEdit order={o} save={(status) => patch({ status })} />
           </label>
           <label className="grow">
             Внутренняя заметка
@@ -198,13 +278,17 @@ function AdminOrder() {
           {msg && <span className="muted small">{msg}</span>}
         </div>
       </div>
-      <Review order={o} update={setO} />
+      <Review
+        order={o}
+        update={setO}
+        reload={() =>
+          api('/admin/orders/' + id)
+            .then(setO)
+            .catch((e) => notify(e.message))
+        }
+      />
       {o.paid_at && <Distribution o={o} />}
-      <datalist id="domains">
-        {domains.map((d) => (
-          <option key={d} value={d} />
-        ))}
-      </datalist>
+
       {o.items.length < o.links_count && (
         <div className="muted small">
           Показаны первые {o.items.length} из {o.links_count} позиций — полный список в «Внутренний CSV
@@ -229,6 +313,7 @@ function AdminOrder() {
               <ItemRow
                 key={i.id}
                 i={i}
+                domains={domains}
                 reload={() => api('/admin/orders/' + id).then(setO)}
                 onPatch={(b) => patchItem(i.id, b)}
               />
@@ -240,7 +325,7 @@ function AdminOrder() {
   )
 }
 
-function ItemRow({ i, onPatch, reload }) {
+function ItemRow({ i, onPatch, reload, domains }) {
   const [url, setUrl] = useState(i.placed_url)
   const [domain, setDomain] = useState('')
   useEffect(() => setUrl(i.placed_url), [i.placed_url])
@@ -253,11 +338,10 @@ function ItemRow({ i, onPatch, reload }) {
         <div className="muted small">{i.anchor}</div>
       </td>
       <td className="nowrap">
-        <input
-          type="date"
+        <Calendar
           aria-label="Дата размещения"
-          defaultValue={i.scheduled_date || ''}
-          onBlur={async (e) => {
+          value={i.scheduled_date || ''}
+          onChange={async (e) => {
             const day = e.target.value
             if (
               day &&
@@ -270,13 +354,13 @@ function ItemRow({ i, onPatch, reload }) {
         {i.date_from ? `${fmtDate(i.date_from)} — ${fmtDate(i.date_to)}` : '—'}
       </td>
       <td>
-        <select value={i.status} onChange={(e) => onPatch({ status: e.target.value })}>
+        <Select value={i.status} onChange={(e) => onPatch({ status: e.target.value })}>
           {Object.entries(ITEM_STATUS).map(([k, v]) => (
             <option key={k} value={k}>
               {v}
             </option>
           ))}
-        </select>
+        </Select>
       </td>
       <td>
         <div className="row nowrap">
@@ -292,12 +376,20 @@ function ItemRow({ i, onPatch, reload }) {
       </td>
       <td>
         <div className="row nowrap">
-          <input
-            list="domains"
-            value={domain}
-            onChange={(e) => setDomain(e.target.value)}
-            placeholder="новый домен"
-          />
+          <input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="новый домен" />
+          {domain && !domains.includes(domain) && domains.some((d) => d.includes(domain)) && (
+            <Select aria-label="Подходящие домены" value="" onChange={(e) => setDomain(e.target.value)}>
+              <option value="">Подходящие домены</option>
+              {domains
+                .filter((d) => d.includes(domain))
+                .slice(0, 20)
+                .map((d) => (
+                  <option key={d} value={d}>
+                    {d}
+                  </option>
+                ))}
+            </Select>
+          )}
           <button
             className="btn sm"
             disabled={!domain}
@@ -318,196 +410,217 @@ function ItemRow({ i, onPatch, reload }) {
 }
 
 function AdminSites() {
-  const [sites, setSites] = useState(null)
-  const [addText, setAddText] = useState('')
-  const [delText, setDelText] = useState('')
-  const [q, setQ] = useState('')
-  const [show, setShow] = useState('active')
-  const [msg, setMsg] = useState('')
-  const load = () =>
-    api('/admin/sites')
-      .then(setSites)
-      .catch((e) => notify(e.message))
-  useEffect(() => {
-    load()
-  }, [])
-
-  const run = async (path, text, done) => {
+  const [search, seek] = useState(''),
+    [state, filter] = useState('all'),
+    [page, setPage] = useState(1),
+    [rev, refresh] = useState(0),
+    [editing, edit] = useState(null)
+  const [all, setAll] = useState(false),
+    [ids, setIds] = useState([]),
+    [message, report] = useState('')
+  const [data, error] = useData('/admin/catalog?' + new URLSearchParams({ search, state, page }), rev)
+  function reset() {
+    setPage(1)
+    setAll(false)
+    setIds([])
+  }
+  async function run(fn) {
     try {
-      const r = await api(path, { method: 'POST', body: { text } })
-      setMsg(
-        r.removed !== undefined
-          ? `Убрано из каталога: ${r.removed}`
-          : `Добавлено: ${r.added}, обновлено: ${r.updated}`,
-      )
-      done('')
-      load()
+      const result = await fn()
+      report(result)
+      reset()
+      edit(null)
+      refresh((n) => n + 1)
     } catch (e) {
-      setMsg(e.message)
+      report(e.message)
     }
   }
-  const readFile = (e, set) => {
-    const f = e.target.files[0]
-    if (f) f.text().then(set)
-    e.target.value = ''
-  }
-  const toggle = (s) =>
-    api(`/admin/sites/${s.id}`, { method: 'PATCH', body: { is_active: !s.is_active } })
-      .then(load)
-      .catch((e) => notify(e.message))
-  const [editing, setEditing] = useState(null)
-  const saveSite = async (body) => {
-    try {
-      await api(`/admin/sites/${editing}`, { method: 'PATCH', body })
-      setEditing(null)
-      setMsg('Сайт сохранён')
-      load()
-    } catch (e) {
-      notify(e.message)
-    }
-  }
-
-  const list = useMemo(
-    () =>
-      (sites || []).filter(
-        (s) =>
-          (show === 'all' ||
-            (show === 'missing' ? s.is_active && !s.available : (show === 'active') === s.is_active)) &&
-          s.domain.includes(q.trim().toLowerCase()),
-      ),
-    [sites, q, show],
-  )
-  const active = (sites || []).filter((s) => s.is_active).length
-
+  const selected = all ? (data?.total || 0) - ids.length : ids.length
   return (
     <>
-      <div className="grid2">
-        <div className="card stack">
-          <h3>Добавить / обновить сайты списком</h3>
-          <p className="muted small">
-            По строке на сайт: <code>домен; DR; трафик; страна; язык; тематика</code>. Можно только домен.
-            Подходит вставка из Excel/Google Sheets (табуляция) или CSV-файл. Существующие сайты обновятся и
-            вернутся в каталог.
-          </p>
-          <textarea
-            rows="8"
-            value={addText}
-            onChange={(e) => setAddText(e.target.value)}
-            placeholder={'example.com; 45; 12000; US; en; Tech\nsite2.net'}
+      <h2>Сайты</h2>
+      <section className="card stack">
+        <p>Колонки файла: Website, DR, GEO.</p>
+        <label className="btn file">
+          Загрузить сайты
+          <input
+            type="file"
+            accept=".xlsx,.txt,.csv,.tsv"
+            onChange={(e) => {
+              const f = e.target.files[0]
+              e.target.value = ''
+              if (f)
+                run(async () => {
+                  if (f.size > 2000000) throw new Error('Файл больше 2 МБ')
+                  const payload = f.name.toLowerCase().endsWith('.xlsx')
+                    ? { xlsx: await encodeFile(f) }
+                    : { text: await f.text() }
+                  const r = await api('/admin/sites/import', { method: 'POST', body: payload })
+                  return 'Добавлено: ' + r.added + ' · Обновлено: ' + r.updated
+                })
+            }}
           />
-          <div className="row">
-            <button
-              className="btn primary"
-              disabled={!addText.trim()}
-              onClick={() => run('/admin/sites/import', addText, setAddText)}
-            >
-              Добавить
-            </button>
-            <label className="btn ghost sm file">
-              Загрузить CSV
-              <input type="file" accept=".csv,.txt,.tsv" onChange={(e) => readFile(e, setAddText)} />
-            </label>
-          </div>
-        </div>
-        <div className="card stack">
-          <h3>Удалить сайты списком</h3>
-          <p className="muted small">
-            По домену на строку. Сайты пропадут из каталога, но останутся в истории заказов — их можно вернуть
-            повторным добавлением.
-          </p>
-          <textarea
-            rows="8"
-            value={delText}
-            onChange={(e) => setDelText(e.target.value)}
-            placeholder={'example.com\nhttps://www.site2.net/'}
-          />
-          <div className="row">
-            <button
-              className="btn danger"
-              disabled={!delText.trim()}
-              onClick={async () =>
-                (await ask('Убрать эти сайты из каталога?', { ok: 'Удалить', danger: true })) &&
-                run('/admin/sites/remove', delText, setDelText)
-              }
-            >
-              Удалить
-            </button>
-          </div>
-        </div>
-      </div>
-      {msg && <div className="alert info">{msg}</div>}
+        </label>
+        {message && <p role="status">{message}</p>}
+      </section>
       <div className="filters">
-        <input placeholder="Поиск по домену" value={q} onChange={(e) => setQ(e.target.value)} />
-        <select value={show} onChange={(e) => setShow(e.target.value)}>
-          <option value="active">В каталоге ({active})</option>
-          <option value="inactive">Удалённые ({(sites || []).length - active})</option>
-          <option value="missing">Без предложения</option>
-          <option value="all">Все ({(sites || []).length})</option>
-        </select>
+        <input
+          aria-label="Поиск по домену"
+          placeholder="Поиск по домену"
+          value={search}
+          onChange={(e) => {
+            seek(e.target.value)
+            reset()
+          }}
+        />
+        <Select
+          aria-label="Доступность"
+          value={state}
+          onChange={(e) => {
+            filter(e.target.value)
+            reset()
+          }}
+        >
+          {[
+            ['all', 'Все'],
+            ['active', 'Активные'],
+            ['inactive', 'Снятые'],
+            ['missing', 'Без предложения'],
+          ].map(([k, v]) => (
+            <option key={k} value={k}>
+              {v}
+            </option>
+          ))}
+        </Select>
+        <button
+          className="btn danger"
+          disabled={!selected}
+          onClick={async () => {
+            if (
+              await ask('Снять с продажи выбранные сайты (' + selected + ')?', {
+                ok: 'Удалить',
+                danger: true,
+              })
+            )
+              run(async () => {
+                const r = await api('/admin/catalog/deactivate', {
+                  method: 'POST',
+                  body: { all, ids, state, search },
+                })
+                return 'Снято с продажи: ' + r.removed
+              })
+          }}
+        >
+          Удалить выбранные ({selected})
+        </button>
       </div>
-      <div className="table-wrap card flush">
-        <table>
-          <thead>
-            <tr>
-              <th>Сайт</th>
-              <th>DR</th>
-              <th>Трафик</th>
-              <th>Страна</th>
-              <th>Язык</th>
-              <th>Тематика</th>
-              {show !== 'active' && <th>Удалён</th>}
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {list.slice(0, 500).map((s) =>
-              editing === s.id ? (
-                <SiteEditRow
-                  key={s.id}
-                  s={s}
-                  removedCol={show !== 'active'}
-                  onSave={saveSite}
-                  onCancel={() => setEditing(null)}
-                />
-              ) : (
-                <tr key={s.id} className={s.is_active ? '' : 'muted'}>
-                  <td className="domain">{s.domain}</td>
-                  <td>{s.dr}</td>
-                  <td>{fmtNum(s.traffic)}</td>
-                  <td>{s.country}</td>
-                  <td>{s.language}</td>
-                  <td>{s.category}</td>
-                  {show !== 'active' && (
-                    <td className="nowrap">{s.removed_at ? fmtDate(s.removed_at + 'Z') : ''}</td>
-                  )}
-                  <td>
-                    <span className="row nowrap">
-                      <button className="btn ghost sm" onClick={() => setEditing(s.id)}>
-                        Изменить
-                      </button>
-                      <button className="btn ghost sm" onClick={() => toggle(s)}>
-                        {s.is_active ? 'Убрать' : 'Вернуть'}
-                      </button>
-                    </span>
-                  </td>
+      {!data ? (
+        <Feedback error={error} />
+      ) : (
+        <>
+          <p>
+            Всего {data.all} · Доступно {data.available} · Недоступно {data.all - data.available}
+          </p>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>
+                    <input
+                      aria-label="Все по поиску"
+                      type="checkbox"
+                      checked={selected > 0 && selected === data.total}
+                      ref={(el) => {
+                        if (el) el.indeterminate = selected > 0 && selected < data.total
+                      }}
+                      onChange={(e) => {
+                        setAll(e.target.checked)
+                        setIds([])
+                      }}
+                    />
+                  </th>
+                  {['Website', 'DR', 'GEO', 'Поставщики', 'Доступность', ''].map((k) => (
+                    <th key={k}>{k}</th>
+                  ))}
                 </tr>
-              ),
-            )}
-          </tbody>
-        </table>
-      </div>
-      {list.length > 500 && (
-        <p className="muted small">Показаны первые 500 из {list.length} — уточните поиск.</p>
+              </thead>
+              <tbody>
+                {data.items.map((s) =>
+                  editing === s.id ? (
+                    <SiteEditRow
+                      key={s.id}
+                      s={s}
+                      onCancel={() => edit(null)}
+                      onSave={(body) =>
+                        run(async () => {
+                          await api('/admin/sites/' + s.id, { method: 'PATCH', body })
+                          return 'Сайт сохранён'
+                        })
+                      }
+                    />
+                  ) : (
+                    <tr key={s.id}>
+                      <td>
+                        <input
+                          aria-label={s.domain}
+                          type="checkbox"
+                          checked={all !== ids.includes(s.id)}
+                          onChange={() =>
+                            setIds(ids.includes(s.id) ? ids.filter((i) => i !== s.id) : [...ids, s.id])
+                          }
+                        />
+                      </td>
+                      <td>{s.domain}</td>
+                      <td>{s.dr}</td>
+                      <td>{s.country}</td>
+                      <td>{s.supplier_count}</td>
+                      <td>
+                        {!s.is_active
+                          ? 'Снят с продажи'
+                          : s.available
+                            ? 'Доступен'
+                            : 'Нет активного предложения'}
+                      </td>
+                      <td>
+                        <button className="btn sm" onClick={() => edit(s.id)}>
+                          Изменить
+                        </button>
+                        {!s.is_active && (
+                          <button
+                            className="btn sm"
+                            onClick={() =>
+                              run(async () => {
+                                await api('/admin/sites/' + s.id, {
+                                  method: 'PATCH',
+                                  body: { is_active: true },
+                                })
+                                return 'Сайт восстановлен'
+                              })
+                            }
+                          >
+                            Вернуть
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ),
+                )}
+              </tbody>
+            </table>
+            {!data.total && <p>Сайтов нет</p>}
+          </div>
+          <Pager page={page} setPage={setPage} total={data.total} />
+        </>
       )}
     </>
   )
 }
 
-const SITE_FIELDS = ['domain', 'dr', 'traffic', 'country', 'language', 'category']
+const SITE_FIELDS = ['domain', 'dr', 'country']
 
 function SiteEditRow({ s, removedCol, onSave, onCancel }) {
   const [v, setV] = useState(() => Object.fromEntries(SITE_FIELDS.map((k) => [k, s[k] ?? ''])))
-  const save = () => onSave({ ...v, dr: +v.dr || 0, traffic: +v.traffic || 0 })
+  const save = () => onSave({ ...v, dr: +v.dr || 0 })
   return (
     <tr
       className="selected editing"

@@ -93,14 +93,11 @@ def dispatch(db, job):
                 "reply_markup": {
                     "inline_keyboard": [
                         [{"text": "Продолжить оформление", "url": os.getenv("SITE_URL", "") + "/cart"}],
-                        [
-                            {
-                                "text": "Связаться с поддержкой",
-                                "url": "https://t.me/"
-                                + os.getenv("TELEGRAM_BOT_NAME", "")
-                                + "?start=support",
-                            }
-                        ],
+                        *(
+                            [[{"text": "Связаться с поддержкой", "url": tg.support_url()}]]
+                            if tg.support_url()
+                            else []
+                        ),
                         [{"text": "Отказаться от таких уведомлений", "callback_data": "reminders:off"}],
                     ]
                 },

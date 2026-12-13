@@ -12,9 +12,11 @@ from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from lifecycle import stopping
+from selections import assignments, counts, quantities, MAX_ITEMS
 import authentication as auth
 from db import Cart, SessionLocal, Site, User, get_db, now
-from planning import catalog, schedule
+from planning import catalog, schedule, normalize_url
 
 router = APIRouter()
 MODES = Literal["sites", "groups", "auto"]
@@ -52,17 +54,13 @@ def ensure_cart(db, uid):
 
 
 def group_count(data, i):
-    g = data["groups"][i]
-    if data["mode"] == "auto":
-        return g["count"]
-    if data["mode"] == "groups":
-        return len(g["siteIds"])
-    return len(data["siteIds"][i :: len(data["groups"])])
+    return counts(data).get(i, 0)
 
 
 def persist_dates(data):
+    totals = counts(data)
     for i, g in enumerate(data.get("groups", [])):
-        n = group_count(data, i)
+        n = totals.get(i, 0)
         signature = [g["date_from"], g["date_to"], g["useDates"], g["randomDates"], n, g["seed"]]
         if g.get("schedule_signature") != signature:
             g["days"] = schedule(g, n)
@@ -73,11 +71,26 @@ def snapshot(cart):
     data = copy.deepcopy(cart.content)
     all_dates = Counter()
     total = 0
+    totals = counts(data)
+    donors = {sid for _, sid, _ in assignments(data)}
+    data.pop("distribution", None)
+    data.pop("quantities", None)
+    ready = bool(data.get("groups"))
     for i, g in enumerate(data.get("groups", [])):
-        n = group_count(data, i)
+        n = totals.get(i, 0)
+        try:
+            normalize_url(g["acceptor"])
+        except (ValueError, UnicodeError):
+            ready = False
+        ready = bool(ready and n and g["anchor"].strip() and (not g["useDates"] or g["date_from"]))
         total += n
         all_dates.update(g.pop("days", None) or schedule(g, n))
         g.pop("schedule_signature", None)
+        g.pop("quantities", None)
+        g["placements"] = n
+        g["filters"] = {
+            k: v for k, v in g.get("filters", {}).items() if k in {"q", "country", "drMin", "drMax"}
+        }
         g["selected"] = len(g["siteIds"])
         g["siteIds"] = g["siteIds"][:50]
         del g["seed"]
@@ -96,6 +109,8 @@ def snapshot(cart):
         **data,
         "forecast": forecast if projected else None,
         "version": cart.version,
+        "unique": len(donors),
+        "ready": ready,
         "count": total,
         "days": dict(sorted(all_dates.items())),
     }
@@ -113,14 +128,28 @@ def conflict(cart):
 
 class Change(BaseModel):
     version: int = Field(ge=0)
-    op: Literal["mode", "clear", "group", "append", "remove", "copy", "selection", "reroll", "import"]
+    op: Literal[
+        "mode",
+        "clear",
+        "group",
+        "append",
+        "remove",
+        "copy",
+        "selection",
+        "drop",
+        "reroll",
+        "import",
+        "import_file",
+    ]
     mode: MODES | None = None
     index: int = Field(default=0, ge=0)
     source: int = Field(default=0, ge=0)
     values: dict = {}
     ids: list[Annotated[int, Field(ge=1, le=2**31 - 1)]] | None = Field(default=None, max_length=20000)
     filters: dict = {}
+    quantity: Annotated[int, Field(strict=True, ge=0, le=MAX_ITEMS)] | None = None
     selected: bool = True
+    xlsx: str | None = Field(None, max_length=2700000)
     rows: list[dict] = Field(default=[], max_length=200)
 
 
@@ -135,7 +164,7 @@ def edit_group(g, values):
                 date.fromisoformat(v)
         elif k in {"randomDates", "useDates", "exclude"} and type(v) is bool:
             pass
-        elif k == "count" and isinstance(v, int) and 0 <= v <= 100000:
+        elif k == "count" and type(v) is int and 0 <= v <= 100000:
             pass
         elif k == "filters" and isinstance(v, dict):
             from planning import validate_filters
@@ -146,7 +175,28 @@ def edit_group(g, values):
         g[k] = v
 
 
-def apply_change(db, data, p):
+def eligible(db, filters, data, index, uid):
+    q = catalog(db, filters)
+    groups = data.get("groups", [])
+    if (
+        uid
+        and (data.get("mode") != "sites" or len(groups) == 1)
+        and index < len(groups)
+        and groups[index].get("exclude")
+        and groups[index].get("acceptor")
+    ):
+        from planning import exclude_ids
+
+        try:
+            excluded = exclude_ids(db, uid, groups[index]["acceptor"])
+        except ValueError:
+            raise HTTPException(422, "Проверьте URL акцептора")
+        if excluded:
+            q = q.filter(~Site.id.in_(excluded))
+    return q
+
+
+def apply_change(db, data, p, uid=None):
     if p.op == "clear":
         return {}
     if p.op == "mode":
@@ -159,49 +209,112 @@ def apply_change(db, data, p):
     g = groups[p.index]
     if p.op == "group":
         edit_group(g, p.values)
+        if "count" in p.values:
+            g["count_requested"] = True
     elif p.op == "append":
+        data.pop("distribution", None)
         groups.append(group())
     elif p.op == "remove":
         if len(groups) == 1:
             raise ValueError("В заказе нужна хотя бы одна группа")
+        data.pop("distribution", None)
         groups.pop(p.index)
     elif p.op == "copy":
         if mode != "groups" or p.source >= len(groups):
             raise ValueError("Нет такого списка")
         g["siteIds"] = list(groups[p.source]["siteIds"])
-    elif p.op == "selection":
+        g["quantities"] = dict(groups[p.source].get("quantities", {}))
+    elif p.op == "drop" and mode == "sites":
+        if not p.ids or len(p.ids) != 1:
+            raise ValueError("Укажите одного донора")
+        sid = p.ids[0]
+        left = {str(i): n for i, site, n in assignments(data) if site == sid and i != p.index}
+        # Keep the round-robin starting group of the next donor after a targeted removal.
+        offset = 0
+        previous = None
+        for site, n in quantities(data):
+            offset = data.get("distribution", {}).get(f"offset:{site}", offset)
+            if previous == sid:
+                data.setdefault("distribution", {})[f"offset:{site}"] = offset
+                break
+            previous = site
+            offset = (offset + n) % len(groups)
+        if left:
+            data.setdefault("distribution", {})[str(sid)] = left
+            data.setdefault("quantities", {})[str(sid)] = sum(left.values())
+        elif sid in data["siteIds"]:
+            data["siteIds"].remove(sid)
+            data.get("distribution", {}).pop(str(sid), None)
+            data.get("quantities", {}).pop(str(sid), None)
+    elif p.op in {"selection", "drop"}:
         target = data if mode == "sites" else g
         if mode == "auto":
             raise ValueError("Для автоподбора укажите количество")
-        q = catalog(db, p.filters).with_entities(Site.id).order_by(Site.id)
+        selected = p.op != "drop" and p.selected and p.quantity != 0
+        if p.quantity is not None and (not p.ids or len(p.ids) != 1):
+            raise ValueError("Укажите одного донора")
+        q = eligible(db, p.filters, data, p.index, uid).with_entities(Site.id).order_by(Site.id)
         if p.ids is not None:
             ids = set(p.ids)
-            matching = ids if not p.selected else {s for s, in q.filter(Site.id.in_(ids))}
+            matching = ids if not selected else {s for s, in q.filter(Site.id.in_(ids))}
         else:
             matching = {s for s, in q}
         current = target["siteIds"]
         target["siteIds"] = (
             current + sorted(matching - set(current))
-            if p.selected
+            if selected
             else [s for s in current if s not in matching]
         )
+        for sid in matching:
+            if not selected or p.quantity is not None:
+                target.get("distribution", {}).pop(str(sid), None)
+                if selected:
+                    target.setdefault("quantities", {})[str(sid)] = p.quantity
+                else:
+                    target.get("quantities", {}).pop(str(sid), None)
         if len(target["siteIds"]) > 20000:
             raise ValueError("В одном списке доступно до 20 000 доноров")
-    elif p.op == "import":
+    elif p.op in {"import", "import_file"}:
+        if p.op == "import_file":
+            if not p.xlsx:
+                raise ValueError("Выберите XLSX")
+            parsed = import_preview(ImportData(mode=mode, xlsx=p.xlsx))
+            if parsed["errors"] or not parsed["rows"]:
+                raise ValueError("\n".join(parsed["errors"]) or "Файл пуст")
+            rows = parsed["rows"]
+        else:
+            rows = p.rows
         if (
-            p.rows
+            rows
             and len(groups) == 1
-            and not (groups[0]["anchor"] or groups[0]["acceptor"] or groups[0]["siteIds"])
+            and not any(
+                groups[0].get(k)
+                for k in (
+                    "anchor",
+                    "acceptor",
+                    "siteIds",
+                    "useDates",
+                    "date_from",
+                    "date_to",
+                    "exclude",
+                    "filters",
+                    "count_requested",
+                )
+            )
+            and groups[0].get("count", 1) in (0, 1)
         ):
             groups.clear()
-        for row in p.rows:
+        data.pop("distribution", None)
+        for row in rows:
             new = group()
             edit_group(new, row)
             groups.append(new)
     elif p.op == "reroll":
         changed = False
         for i, g in enumerate(groups):
-            if not (g["useDates"] and g["randomDates"] and g["date_from"] and g["date_to"] > g["date_from"]):
+            if not (
+                g["useDates"] and g["randomDates"] and g["date_from"] and g["date_to"] > g["date_from"]
+            ):
                 continue
             n = group_count(data, i)
             previous = g.get("days") or schedule(g, n)
@@ -211,11 +324,13 @@ def apply_change(db, data, p):
             persist_dates(data)
             if g["days"] == previous:
                 # A nonconstant sequence always has a distinct one-position rotation.
-                counts = list(previous.values())
-                g["days"] = dict(zip(previous, counts[1:] + counts[:1]))
+                day_counts = list(previous.values())
+                g["days"] = dict(zip(previous, day_counts[1:] + day_counts[:1]))
             changed = True
         if not changed:
             raise ValueError("Для текущего количества другой план недоступен")
+    if sum(counts(data).values()) > MAX_ITEMS:
+        raise ValueError(f"Не больше {MAX_ITEMS} размещений")
     if len(groups) > 200:
         raise ValueError("В одном заказе доступно до 200 групп")
     return data
@@ -235,7 +350,7 @@ def mutate(p: Change, user: User = Depends(auth.current_user), db: Session = Dep
     if cart.version != p.version:
         conflict(cart)
     try:
-        data = apply_change(db, copy.deepcopy(cart.content), p)
+        data = apply_change(db, copy.deepcopy(cart.content), p, user.id)
         if data == cart.content:
             return snapshot(cart)
         persist_dates(data)
@@ -272,7 +387,7 @@ async def events(request: Request):
 
     async def stream():
         previous = -1
-        while not await request.is_disconnected():
+        while not stopping.is_set() and not await request.is_disconnected():
             current = await asyncio.to_thread(version)
             if current is None:
                 return
@@ -302,29 +417,64 @@ def sites(
 
     rate_limit(f"catalog:{user.id}", 180, 60)
     rate_limit(f"catalog-ip:{request.client.host if request.client else '?'}", 600, 60)
-    fields = ("domain", "dr", "traffic", "country", "language", "category")
+    fields = ("domain", "dr", "country")
     if sort not in fields:
         raise HTTPException(422, "Неизвестный порядок сортировки")
-    q = catalog(db, dict(request.query_params))
     col = getattr(Site, sort)
     cart = ensure_cart(db, user.id).content
-    selected = cart.get("siteIds", [])
+    q = eligible(db, dict(request.query_params), cart, index, user.id)
+    target = cart
     if cart.get("mode") == "groups" and index < len(cart["groups"]):
-        selected = cart["groups"][index]["siteIds"]
-    selected = set(selected)
+        target = cart["groups"][index]
+    selected = dict(quantities(target)) if "siteIds" in target else {}
     rows = q.order_by(col.desc() if desc else col, Site.id).offset((page - 1) * limit).limit(limit)
     return {
         "total": q.count(),
+        "countries": [
+            c for c, in catalog(db, {}).with_entities(Site.country).distinct().order_by(Site.country) if c
+        ],
         "items": [
             {
                 "id": s.id,
                 "selected": s.id in selected,
-                "is_active": True,
+                "quantity": selected.get(s.id, 0),
                 **{k: getattr(s, k) for k in fields},
             }
             for s in rows
         ],
     }
+
+
+@router.get("/api/cart/selected")
+def selected_sites(
+    index: int = Query(0, ge=0),
+    page: int = Query(1, ge=1),
+    user: User = Depends(auth.current_user),
+    db: Session = Depends(get_db),
+):
+    data = ensure_cart(db, user.id).content
+    rows = [(sid, n) for i, sid, n in assignments(data) if i == index]
+    visible = rows[(page - 1) * 50 : page * 50]
+    names = dict(db.query(Site.id, Site.domain).filter(Site.id.in_([sid for sid, _ in visible])).all())
+    return {
+        "total": len(rows),
+        "items": [{"id": sid, "domain": names.get(sid), "quantity": n} for sid, n in visible],
+    }
+
+
+@router.get("/api/cart/template")
+def template(mode: MODES, user: User = Depends(auth.current_user)):
+    from io import BytesIO
+    from openpyxl import Workbook
+    from fastapi.responses import Response
+
+    wb = Workbook()
+    wb.active.append(["anchor", "URL"] + (["Count"] if mode == "auto" else []))
+    buf = BytesIO()
+    wb.save(buf)
+    return Response(
+        buf.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
 
 
 class ImportData(BaseModel):
@@ -352,8 +502,10 @@ def import_preview(p: ImportData, user: User = Depends(auth.current_user)):
                 or any(v.lstrip().startswith(("=", "+", "@", "-")) for v in values)
             ):
                 raise ValueError("пустой анкор или формула")
-            count = int(values[2]) if len(values) == 3 else 1
-            if not 1 <= count <= 100000:
+            count = (
+                int(values[2]) if len(values) == 3 and values[2].strip() else (0 if p.mode == "auto" else 1)
+            )
+            if not 0 <= count <= 100000 or (len(values) == 3 and values[2].strip() and not count):
                 raise ValueError("проверьте количество")
             rows.append(dict(anchor=anchor, acceptor=normalize_url(url), count=count))
         except ValueError as e:
